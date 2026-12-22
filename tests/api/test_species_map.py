@@ -263,6 +263,9 @@ def test_endemism_levels():
     assert endemism("MX", 3, 0.002, 0.002) is None
     # tables built before the range scan
     assert endemism("PR", None, None, None) is None
+    # an introduced population gets no marker, however small its range
+    assert endemism("PR", 3, 0.4, 0.4, 0.97) is None
+    assert endemism("PR", 3, 0.4, 0.4, 0.02)["range"] == "tiny"
 
 
 def test_species_carry_endemism_when_the_tables_have_it(tmp_path, monkeypatch):

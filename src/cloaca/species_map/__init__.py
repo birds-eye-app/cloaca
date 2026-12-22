@@ -93,6 +93,7 @@ ENDEMIC_COLUMNS = {
     "home_share": "DOUBLE",
     "region_share": "DOUBLE",
     "country_share": "DOUBLE",
+    "exotic_share": "DOUBLE",
 }
 ENDEMIC_SHARE = 0.99  # not 1.0: one misplaced pin or a vagrant must not undo an endemic
 NEAR_SHARE = 0.90
@@ -105,6 +106,10 @@ NEAR_MAX_RANGE = 150
 RANGE_TIERS = ((5, "tiny"), (20, "small"))
 # a small range only counts here if this is part of it, not where a vagrant turned up
 RANGE_MIN_SHARE = 0.05
+# Share of a species' records in this country that eBird marks as an introduced population.
+# Past this the bird is here because people brought it: no marker, however few squares
+# it occupies (an escaped cockatoo is not a small-range bird).
+INTRODUCED_SHARE = 0.5
 
 
 def endemism(
@@ -112,6 +117,7 @@ def endemism(
     range_cells: Optional[int],
     region_share: Optional[float],
     country_share: Optional[float],
+    exotic_share: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """How special a species is to this region, or None for an ordinary bird (or no data).
 
@@ -125,6 +131,8 @@ def endemism(
     """
     if range_cells is None or country_share is None:
         return None
+    if (exotic_share or 0) >= INTRODUCED_SHARE:
+        return None  # introduced here
     country = region.split("-")[0]
     level = place = None
     if "-" in region and (region_share or 0) >= ENDEMIC_SHARE:
@@ -367,12 +375,28 @@ class SpeciesMap:
         rows = self._query(
             "SELECT species_code, common_name, scientific_name, family, period, "
             "k_day, n_day, cells_day, k_night, n_night, cells_night, "
-            "range_cells, region_share, country_share "
+            "range_cells, region_share, country_share, exotic_share "
             "FROM species WHERE region = ? ORDER BY taxon_order",
             [region],
         )
         out = []
-        for code, name, sci, family, period, kd, nd, cd, kn, nn, cn, rc, rs, cs in rows:
+        for (
+            code,
+            name,
+            sci,
+            family,
+            period,
+            kd,
+            nd,
+            cd,
+            kn,
+            nn,
+            cn,
+            rc,
+            rs,
+            cs,
+            xs,
+        ) in rows:
             k, n, cells = (kn, nn, cn) if period == "night" else (kd, nd, cd)
             k, n = float(k or 0), float(n or 0)
             out.append(
@@ -389,7 +413,7 @@ class SpeciesMap:
                     "periods": [
                         p for p, kk in (("day", kd), ("night", kn)) if kk and kk > 0
                     ],
-                    "endemic": endemism(region, rc, rs, cs),
+                    "endemic": endemism(region, rc, rs, cs, xs),
                 }
             )
         return {"region": region, "species": out}
@@ -425,13 +449,13 @@ class SpeciesMap:
         cell_deg = round(base_deg * scale, 6)
         sp = self._query(
             "SELECT species_code, common_name, scientific_name, family, period, "
-            "range_cells, region_share, country_share "
+            "range_cells, region_share, country_share, exotic_share "
             "FROM species WHERE region = ? AND species_code = ?",
             [region, species],
         )
         if not sp:
             raise HTTPException(404, f"{species} is not mapped in {region}")
-        code, name, sci, family, default_period, rc, rs, cs = sp[0]
+        code, name, sci, family, default_period, rc, rs, cs, xs = sp[0]
         used = default_period if period == "auto" else period
 
         rows = self._query(
@@ -529,7 +553,7 @@ class SpeciesMap:
                 "scientific_name": sci,
                 "family": family,
                 "period": default_period,
-                "endemic": endemism(region, rc, rs, cs),
+                "endemic": endemism(region, rc, rs, cs, xs),
             },
             "period": used,
             "month": month,
