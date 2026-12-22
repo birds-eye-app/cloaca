@@ -55,7 +55,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import duckdb
 from fastapi import HTTPException
 
-REGION_RE = re.compile(r"^[A-Z]{2}$")
+# a country ("PR") or a state / province ("US-NY")
+REGION_RE = re.compile(r"^[A-Z]{2}(-[A-Z0-9]{1,3})?$")
+# The two small tables are held in memory. `cells` and `obs` grow with every region (one US
+# state is ~30x Puerto Rico), so they are queried in place: both files are sorted by region and
+# then by the columns the queries filter on, and DuckDB skips the row groups that cannot match.
+IN_MEMORY = ("regions", "species")
 SPECIES_RE = re.compile(r"^[a-z0-9]{3,12}$")
 PERIODS = ("day", "night")
 FILES = ("regions", "cells", "obs", "species")
@@ -92,7 +97,7 @@ def window(month: int) -> List[int]:
 
 
 class SpeciesMap:
-    """The four tables in one in-memory DuckDB, reloaded when the files change."""
+    """The four tables behind one DuckDB connection, reopened when the files change."""
 
     def __init__(self, directory: Optional[str] = None):
         self.dir = (
@@ -104,7 +109,8 @@ class SpeciesMap:
         self._lock = threading.Lock()
         self._mtimes: tuple = ()
         self.meta: Dict[str, Any] = {"ready": False}
-        self._cells = lru_cache(maxsize=512)(self._cells_uncached)
+        # a widespread species in a large region is tens of thousands of cells: keep few
+        self._cells = lru_cache(maxsize=16)(self._cells_uncached)
         self._species = lru_cache(maxsize=64)(self._species_uncached)
 
     # --- loading ------------------------------------------------------------------------
@@ -122,7 +128,8 @@ class SpeciesMap:
         con = duckdb.connect()
         con.execute("SET memory_limit='256MB'; SET threads=2;")
         for name, path in paths.items():
-            con.execute(f"CREATE TABLE {name} AS SELECT * FROM read_parquet('{path}')")
+            kind = "TABLE" if name in IN_MEMORY else "VIEW"
+            con.execute(f"CREATE {kind} {name} AS SELECT * FROM read_parquet('{path}')")
         regions = [
             {
                 "code": r[0],
@@ -242,10 +249,10 @@ class SpeciesMap:
         rows = self._query(
             "SELECT c.cy, c.cx, c.n, coalesce(o.k, 0), c.observers, c.obs_eff, "
             "coalesce(o.obs_det, 0), c.hotspot, c.hotspot_id, c.hotspots, c.county "
-            "FROM cells c LEFT JOIN obs o ON o.region = c.region AND o.period = c.period "
-            "AND o.month = c.month AND o.cy = c.cy AND o.cx = c.cx AND o.species_code = ? "
+            "FROM cells c LEFT JOIN (SELECT cy, cx, k, obs_det FROM obs WHERE region = ? "
+            "AND species_code = ? AND period = ? AND month = ?) o USING (cy, cx) "
             "WHERE c.region = ? AND c.period = ? AND c.month = ?",
-            [species, region, used, month],
+            [region, species, used, month, region, used, month],
         )
         cells = []
         total_n = total_k = 0
@@ -306,11 +313,12 @@ class SpeciesMap:
         season = {
             m: (n, k)
             for m, n, k in self._query(
-                "SELECT c.month, sum(c.n), coalesce(sum(o.k), 0) FROM cells c "
-                "LEFT JOIN obs o ON o.region = c.region AND o.period = c.period "
-                "AND o.month = c.month AND o.cy = c.cy AND o.cx = c.cx AND o.species_code = ? "
-                "WHERE c.region = ? AND c.period = ? AND c.month > 0 GROUP BY 1",
-                [species, region, used],
+                "SELECT c.month, c.n, coalesce(o.k, 0) FROM "
+                "(SELECT month, sum(n) AS n FROM cells WHERE region = ? AND period = ? "
+                "AND month > 0 GROUP BY 1) c LEFT JOIN (SELECT month, sum(k) AS k FROM obs "
+                "WHERE region = ? AND species_code = ? AND period = ? AND month > 0 "
+                "GROUP BY 1) o USING (month)",
+                [region, used, region, species, used],
             )
         }
         return {

@@ -240,6 +240,8 @@ def test_bad_input(client):
     get = client.get
     assert get("/v1/species_map/species", params={"region": "pr"}).status_code == 400
     assert get("/v1/species_map/species", params={"region": "US"}).status_code == 404
+    assert get("/v1/species_map/species", params={"region": "US-NY"}).status_code == 404
+    assert get("/v1/species_map/species", params={"region": "US-ny"}).status_code == 400
     cells = "/v1/species_map/cells"
     ok = {"region": "PR", "species": "purtod1"}
     assert get(cells, params={**ok, "species": "x'; DROP"}).status_code == 400
