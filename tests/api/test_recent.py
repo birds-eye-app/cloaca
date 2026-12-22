@@ -5,7 +5,9 @@ import pytest
 from cloaca.api import recent
 
 
-def obs(code, sci, loc, name="Somewhere", lat=17.0, lng=-96.7):
+def obs(
+    code, sci, loc, name="Somewhere", lat=17.0, lng=-96.7
+):  # L900: far from any hotspot
     return NS(
         species_code=code,
         com_name=code.title(),
@@ -35,18 +37,24 @@ def ebird(monkeypatch):
     hotspots = [
         NS(
             loc_id="L1",
+            lat=17.0,
+            lng=-96.7,
             country_code="MX",
             subnational1_code="MX-OAX",
             subnational2_code="MX-OAX-067",
         ),
         NS(
             loc_id="L2",
+            lat=17.3,
+            lng=-96.7,
             country_code="MX",
             subnational1_code="MX-OAX",
             subnational2_code="MX-OAX-067",
         ),
         NS(
             loc_id="L3",
+            lat=18.5,
+            lng=-97.5,
             country_code="MX",
             subnational1_code="MX-PUE",
             subnational2_code=None,
@@ -55,11 +63,12 @@ def ebird(monkeypatch):
     near = [
         obs("dwajay1", "Cyanolyca nanus", "L1"),
         obs("rocpig", "Columba livia", "L1"),
-        obs("bkvori", "Icterus wagleri", "L900"),
+        obs("bkvori", "Icterus wagleri", "L900", lat=17.02),
+        obs("grnjay", "Cyanocorax yncas", "L901", lat=16.5),
     ]
     region = [
         obs("dwajay1", "Cyanolyca nanus", "L1"),
-        obs("oaxspa1", "Aimophila notosticta", "L777"),
+        obs("oaxspa1", "Aimophila notosticta", "L777", lat=15.9),
     ]
 
     def by_species(kw):
@@ -70,7 +79,23 @@ def ebird(monkeypatch):
 
     client = NS(
         ref=NS(
-            hotspot=NS(geo=FakeList(hotspots, calls, "hotspots")),
+            hotspot=NS(
+                geo=FakeList(hotspots, calls, "hotspots"),
+                list=FakeList(
+                    [
+                        NS(
+                            loc_id="L777",
+                            lat=15.9,
+                            lng=-96.7,
+                            country_code="MX",
+                            subnational1_code="MX-OAX",
+                            subnational2_code="MX-OAX-900",
+                        )
+                    ],
+                    calls,
+                    "state hotspots",
+                ).list,
+            ),
             region=NS(
                 list=FakeList(
                     [NS(code="MX-OAX-067", name="Oaxaca de Juarez")], calls, "counties"
@@ -101,18 +126,33 @@ async def test_nearby_places_each_sighting_and_adds_the_rest_of_the_state(ebird)
     assert (out["latitude"], out["longitude"], out["state"]) == (17.0, -96.5, "MX-OAX")
     rows = {(r["species_code"], r["location_id"]): r for r in out["observations"]}
     # the plain rock pigeon is dropped; the regional copy of a sighting already listed is not repeated
-    assert set(rows) == {("dwajay1", "L1"), ("bkvori", "L900"), ("oaxspa1", "L777")}
+    assert set(rows) == {
+        ("dwajay1", "L1"),
+        ("bkvori", "L900"),
+        ("grnjay", "L901"),
+        ("oaxspa1", "L777"),
+    }
     jay = rows[("dwajay1", "L1")]
     assert (jay["country"], jay["state"], jay["county_name"]) == (
         "MX",
         "MX-OAX",
         "Oaxaca de Juarez",
     )
-    # a personal location: eBird does not say where it is
-    assert rows[("bkvori", "L900")]["state"] is None
-    # from the state feed, at a hotspot beyond the radius: the state is known, the county is not
+    assert jay["place_exact"] is True
+    # a personal location 2 km from a hotspot takes that hotspot's place, and says so
+    oriole = rows[("bkvori", "L900")]
+    assert (oriole["county_name"], oriole["place_exact"]) == ("Oaxaca de Juarez", False)
+    # one with no hotspot within 10 km stays unplaced
+    lost = rows[("grnjay", "L901")]
+    assert (lost["state"], lost["place_exact"]) == (None, None)
+    # from the state feed, at a hotspot beyond the radius: placed from the state's hotspot list
     far = rows[("oaxspa1", "L777")]
-    assert (far["state"], far["county"], far["nearby"]) == ("MX-OAX", None, False)
+    assert (far["state"], far["county"], far["nearby"], far["place_exact"]) == (
+        "MX-OAX",
+        "MX-OAX-900",
+        False,
+        True,
+    )
     assert jay["nearby"] is True
 
     before = len(ebird)
@@ -133,3 +173,24 @@ async def test_species_is_capped_and_cached(ebird):
     assert (
         sum(1 for name, _ in ebird if name == "species") == recent.MAX_SPECIES_PER_CALL
     )
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_stops_the_lookups_instead_of_failing_the_request(
+    ebird, monkeypatch
+):
+    client = recent.get_phoebe_client()
+    asked = []
+
+    async def limited(**kwargs):
+        asked.append(kwargs["species_code"])
+        if len(asked) > 2:
+            raise RuntimeError("Client error '429 Too Many Requests'")
+        return [obs(kwargs["species_code"], "Cyanolyca nanus", "L1")]
+
+    monkeypatch.setattr(client.data.observations.nearest.geo_species, "list", limited)
+    out = await recent.species(17.0, -96.5, [f"sp{i:03d}" for i in range(10)])
+    assert len(out["observations"]) == 2
+    assert len(out["missed"]) == 8
+    # after the 429 nothing more was sent to eBird
+    assert len(asked) <= 2 + recent.SPECIES_CALLS_AT_ONCE
