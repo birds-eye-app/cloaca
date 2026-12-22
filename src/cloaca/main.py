@@ -189,6 +189,13 @@ def species_map_cells(
     return species_map.cells(region, species, month, period, scale)
 
 
+@Cloaca_App.get("/v1/species_map/hotspots")
+def species_map_hotspots(
+    region: str, species: str, month: int = 0, period: str = "auto"
+) -> Dict[str, Any]:
+    return species_map.hotspots(region, species, month, period)
+
+
 @Cloaca_App.on_event("startup")
 @repeat_every(seconds=60 * 30)  # picks up new files without a restart
 async def load_species_map():
