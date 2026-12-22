@@ -17,6 +17,7 @@ from cloaca.api.get_new_lifers_by_region import (
     get_regional_mapping,
 )
 from cloaca.api.get_popular_hotspots import get_popular_hotspots_api
+from cloaca.api import recent
 
 from cloaca.api.upload_lifers_csv import UploadLifersResponse, upload_lifers_csv
 from cloaca.big_days import big_days
@@ -119,6 +120,20 @@ async def regional_lifers(
     print("returning", len(regional_lifers), "regional lifers")
 
     return regional_lifers
+
+
+# Recent sightings for the Birds Eye targets map. These take no list and no upload: the page
+# compares them with the birder's own lists in the browser. See cloaca/api/recent.py.
+@Cloaca_App.get("/v1/recent/nearby")
+async def recent_nearby(latitude: float, longitude: float) -> Dict[str, Any]:
+    return await recent.nearby(latitude, longitude)
+
+
+@Cloaca_App.get("/v1/recent/species")
+async def recent_species(
+    latitude: float, longitude: float, species: str
+) -> Dict[str, Any]:
+    return await recent.species(latitude, longitude, species.split(","))
 
 
 def get_duck_db_conn_from_state() -> duckdb.DuckDBPyConnection:
