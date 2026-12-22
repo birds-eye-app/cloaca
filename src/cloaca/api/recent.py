@@ -22,6 +22,7 @@ from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 from cloaca.api.shared import (
+    fetch_ebird_taxonomy_with_cache,
     get_phoebe_client,
     get_taxonomy_info_for_species_code,
     round_to_nearest_half,
@@ -286,3 +287,18 @@ async def species(
         "missed": sorted(missed),
         "observations": await _finish([dict(r) for r in rows]),
     }
+
+
+async def current_species() -> Dict[str, Any]:
+    """Every species in eBird's current taxonomy, by scientific name.
+
+    The page checks a birder's export against this, in the browser, to say when the export
+    predates a taxonomy update (renamed or split species would otherwise look like targets).
+    """
+    taxonomy = await fetch_ebird_taxonomy_with_cache()
+    names = sorted(
+        item.sci_name
+        for item in taxonomy.values()
+        if item.category == "species" and item.sci_name
+    )
+    return {"count": len(names), "scientific_names": names}

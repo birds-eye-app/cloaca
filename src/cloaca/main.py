@@ -129,6 +129,11 @@ async def recent_nearby(latitude: float, longitude: float) -> Dict[str, Any]:
     return await recent.nearby(latitude, longitude)
 
 
+@Cloaca_App.get("/v1/taxonomy/species")
+async def taxonomy_species() -> Dict[str, Any]:
+    return await recent.current_species()
+
+
 @Cloaca_App.get("/v1/recent/species")
 async def recent_species(
     latitude: float, longitude: float, species: str

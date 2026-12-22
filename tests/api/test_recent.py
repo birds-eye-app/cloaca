@@ -194,3 +194,19 @@ async def test_a_rate_limit_stops_the_lookups_instead_of_failing_the_request(
     assert len(out["missed"]) == 8
     # after the 429 nothing more was sent to eBird
     assert len(asked) <= 2 + recent.SPECIES_CALLS_AT_ONCE
+
+
+@pytest.mark.asyncio
+async def test_current_species_lists_species_only(monkeypatch):
+    async def taxonomy():
+        return {
+            "dwajay1": NS(category="species", sci_name="Cyanolyca nanus"),
+            "x00001": NS(category="hybrid", sci_name="Anas platyrhynchos x rubripes"),
+            "blujay": NS(category="species", sci_name="Cyanocitta cristata"),
+        }
+
+    monkeypatch.setattr(recent, "fetch_ebird_taxonomy_with_cache", taxonomy)
+    assert await recent.current_species() == {
+        "count": 2,
+        "scientific_names": ["Cyanocitta cristata", "Cyanolyca nanus"],
+    }
