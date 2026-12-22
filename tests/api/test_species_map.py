@@ -9,7 +9,14 @@ import duckdb
 import pytest
 from fastapi.testclient import TestClient
 
-from cloaca.species_map import SpeciesMap, endemism, support, wilson, window
+from cloaca.species_map import (
+    SpeciesMap,
+    endemism,
+    place_name,
+    support,
+    wilson,
+    window,
+)
 
 # (cy, cx, n, observers, obs_eff, hotspot, hotspot_id, county, k for the tody, k observers)
 DAY_CELLS = [
@@ -263,6 +270,9 @@ def test_endemism_levels():
     assert endemism("MX", 3, 0.002, 0.002) is None
     # tables built before the range scan
     assert endemism("PR", None, None, None) is None
+    # an introduced population gets no marker, however small its range
+    assert endemism("PR", 3, 0.4, 0.4, 0.97) is None
+    assert endemism("PR", 3, 0.4, 0.4, 0.02)["range"] == "tiny"
 
 
 def test_species_carry_endemism_when_the_tables_have_it(tmp_path, monkeypatch):
@@ -397,3 +407,9 @@ def test_missing_files_answer_503_then_recover(tmp_path, monkeypatch):
         client.get("/v1/species_map/species", params={"region": "PR"}).status_code
         == 200
     )
+
+
+def test_place_names_lose_their_csv_quoting():
+    assert place_name('"Museum--""Back Forty"""') == 'Museum--"Back Forty"'
+    assert place_name("Cobbs Hill Park") == "Cobbs Hill Park"
+    assert place_name(None) is None
