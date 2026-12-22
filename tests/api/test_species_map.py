@@ -9,7 +9,7 @@ import duckdb
 import pytest
 from fastapi.testclient import TestClient
 
-from cloaca.species_map import SpeciesMap, support, wilson, window
+from cloaca.species_map import SpeciesMap, endemism, support, wilson, window
 
 # (cy, cx, n, observers, obs_eff, hotspot, hotspot_id, county, k for the tody, k observers)
 DAY_CELLS = [
@@ -236,6 +236,58 @@ def test_bigger_squares_sum_the_small_ones(client):
         ).status_code
         == 400
     )
+
+
+def test_endemism_levels():
+    # (range_cells, region_share, country_share)
+    assert endemism("MX", 2, 1.0, 1.0) == {
+        "level": "endemic",
+        "place": "MX",
+        "range": "tiny",
+        "range_cells": 2,
+        "country_share": 1.0,
+    }
+    # a mountain range astride a border: tiny range, endemic to neither country
+    guan = endemism("MX", 5, 0.24, 0.24)
+    assert (guan["level"], guan["range"]) == (None, "tiny")
+    # nearly all in one country, modest range: near-endemic without a range tier
+    robin = endemism("MX", 147, 0.94, 0.94)
+    assert (robin["level"], robin["place"], robin["range"]) == ("near", "MX", None)
+    # 90 % of a widespread bird's records being in one country says where the birders are
+    assert endemism("US-NY", 5249, 0.03, 0.92) is None
+    # endemic to the country but not to the state it is being looked at in
+    sparrow = endemism("US-NY", 87, 0.14, 1.0)
+    assert (sparrow["level"], sparrow["place"]) == ("endemic", "US")
+    assert endemism("US-CA", 3, 1.0, 1.0)["place"] == "US-CA"
+    # a vagrant from a tiny range elsewhere is not a local speciality
+    assert endemism("MX", 3, 0.002, 0.002) is None
+    # tables built before the range scan
+    assert endemism("PR", None, None, None) is None
+
+
+def test_species_carry_endemism_when_the_tables_have_it(tmp_path, monkeypatch):
+    make_tables(tmp_path)
+    plain = SpeciesMap(str(tmp_path)).species("PR")["species"]
+    assert all(s["endemic"] is None for s in plain)  # old tables: columns added as NULL
+
+    con = duckdb.connect()
+    con.execute(
+        f"""COPY (SELECT *, CASE species_code WHEN 'purtod1' THEN 15 ELSE 900 END AS range_cells,
+                   'PR' AS home_country, 1.0 AS home_share,
+                   CASE species_code WHEN 'purtod1' THEN 1.0 ELSE 0.2 END AS region_share,
+                   CASE species_code WHEN 'purtod1' THEN 1.0 ELSE 0.2 END AS country_share
+                   FROM '{tmp_path}/species_map_species.parquet')
+            TO '{tmp_path}/with_range.parquet' (FORMAT parquet)"""
+    )
+    (tmp_path / "with_range.parquet").replace(tmp_path / "species_map_species.parquet")
+    sm = SpeciesMap(str(tmp_path))
+    by_code = {s["code"]: s["endemic"] for s in sm.species("PR")["species"]}
+    assert (
+        by_code["purtod1"]["level"] == "endemic"
+        and by_code["purtod1"]["range"] == "small"
+    )
+    assert by_code["prsowl"] is None
+    assert sm.cells("PR", "purtod1")["species"]["endemic"]["place"] == "PR"
 
 
 def test_month_window_and_season(client):

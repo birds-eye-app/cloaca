@@ -81,6 +81,69 @@ def wilson(k: float, n: float) -> Tuple[float, float]:
     return (max(0.0, (centre - half) / denom), min(1.0, (centre + half) / denom))
 
 
+# --- endemism ---------------------------------------------------------------------------
+# The species table may carry where in the WORLD each species is recorded (see endemism()).
+# Tables built before that existed do not have the columns; they are added as NULLs on load.
+ENDEMIC_COLUMNS = {
+    "range_cells": "BIGINT",
+    "home_country": "VARCHAR",
+    "home_share": "DOUBLE",
+    "region_share": "DOUBLE",
+    "country_share": "DOUBLE",
+}
+ENDEMIC_SHARE = 0.99  # not 1.0: one misplaced pin or a vagrant must not undo an endemic
+NEAR_SHARE = 0.90
+# eBird has far more records from some countries than others, so "90 % of its records are in
+# the US" is true of many widespread birds. A near-endemic must also have a small range.
+NEAR_MAX_RANGE = 150
+# 0.25 degree squares (about 27 km) holding 95 % of the records, anywhere in the world. No tier
+# above 20: by 100 squares the count mostly measures how few birders a region has (it marked
+# 93 Mexican species, Rivoli's Hummingbird among them).
+RANGE_TIERS = ((5, "tiny"), (20, "small"))
+# a small range only counts here if this is part of it, not where a vagrant turned up
+RANGE_MIN_SHARE = 0.05
+
+
+def endemism(
+    region: str,
+    range_cells: Optional[int],
+    region_share: Optional[float],
+    country_share: Optional[float],
+) -> Optional[Dict[str, Any]]:
+    """How special a species is to this region, or None for an ordinary bird (or no data).
+
+    Two independent things, because a bird can be either without the other:
+      level  "endemic"  >= 99 % of its records worldwide are in `place` (the region itself for
+                        a state, else its country); "near" >= 90 % in the country AND a small
+                        range; else None
+      range  "tiny" / "small" by how few 0.25 degree squares hold 95 % of its
+             records, ignoring borders - a bird of one mountain range astride a state or
+             national line is "tiny" even though it is endemic to neither side
+    """
+    if range_cells is None or country_share is None:
+        return None
+    country = region.split("-")[0]
+    level = place = None
+    if "-" in region and (region_share or 0) >= ENDEMIC_SHARE:
+        level, place = "endemic", region
+    elif country_share >= ENDEMIC_SHARE:
+        level, place = "endemic", country
+    elif country_share >= NEAR_SHARE and range_cells <= NEAR_MAX_RANGE:
+        level, place = "near", country
+    tier = None
+    if country_share >= RANGE_MIN_SHARE:
+        tier = next((name for limit, name in RANGE_TIERS if range_cells <= limit), None)
+    if level is None and tier is None:
+        return None
+    return {
+        "level": level,
+        "place": place,
+        "range": tier,
+        "range_cells": int(range_cells),
+        "country_share": round(float(country_share), 3),
+    }
+
+
 # How many base squares on a side one returned square may cover: 1 is the data as built, the
 # others are for a map zoomed out too far to show 2 km squares.
 SCALES = (1, 5, 25)
@@ -135,6 +198,10 @@ class SpeciesMap:
         for name, path in paths.items():
             kind = "TABLE" if name in IN_MEMORY else "VIEW"
             con.execute(f"CREATE {kind} {name} AS SELECT * FROM read_parquet('{path}')")
+        have = {r[0] for r in con.execute("DESCRIBE species").fetchall()}
+        for column, kind in ENDEMIC_COLUMNS.items():
+            if column not in have:
+                con.execute(f"ALTER TABLE species ADD COLUMN {column} {kind}")
         regions = [
             {
                 "code": r[0],
@@ -200,12 +267,13 @@ class SpeciesMap:
     def _species_uncached(self, region: str) -> Dict[str, Any]:
         rows = self._query(
             "SELECT species_code, common_name, scientific_name, family, period, "
-            "k_day, n_day, cells_day, k_night, n_night, cells_night "
+            "k_day, n_day, cells_day, k_night, n_night, cells_night, "
+            "range_cells, region_share, country_share "
             "FROM species WHERE region = ? ORDER BY taxon_order",
             [region],
         )
         out = []
-        for code, name, sci, family, period, kd, nd, cd, kn, nn, cn in rows:
+        for code, name, sci, family, period, kd, nd, cd, kn, nn, cn, rc, rs, cs in rows:
             k, n, cells = (kn, nn, cn) if period == "night" else (kd, nd, cd)
             k, n = float(k or 0), float(n or 0)
             out.append(
@@ -222,6 +290,7 @@ class SpeciesMap:
                     "periods": [
                         p for p, kk in (("day", kd), ("night", kn)) if kk and kk > 0
                     ],
+                    "endemic": endemism(region, rc, rs, cs),
                 }
             )
         return {"region": region, "species": out}
@@ -256,13 +325,14 @@ class SpeciesMap:
     ) -> Dict[str, Any]:
         cell_deg = round(base_deg * scale, 6)
         sp = self._query(
-            "SELECT species_code, common_name, scientific_name, family, period "
+            "SELECT species_code, common_name, scientific_name, family, period, "
+            "range_cells, region_share, country_share "
             "FROM species WHERE region = ? AND species_code = ?",
             [region, species],
         )
         if not sp:
             raise HTTPException(404, f"{species} is not mapped in {region}")
-        code, name, sci, family, default_period = sp[0]
+        code, name, sci, family, default_period, rc, rs, cs = sp[0]
         used = default_period if period == "auto" else period
 
         rows = self._query(
@@ -360,6 +430,7 @@ class SpeciesMap:
                 "scientific_name": sci,
                 "family": family,
                 "period": default_period,
+                "endemic": endemism(region, rc, rs, cs),
             },
             "period": used,
             "month": month,
