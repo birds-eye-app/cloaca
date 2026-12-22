@@ -112,6 +112,14 @@ RANGE_MIN_SHARE = 0.05
 INTRODUCED_SHARE = 0.5
 
 
+def place_name(raw: Optional[str]) -> Optional[str]:
+    # A locality name as people wrote it. Names that hold quotes arrive from the source data
+    # still CSV-quoted (wrapped in quotes, inner quotes doubled); undo that.
+    if raw and len(raw) > 1 and raw.startswith('"') and raw.endswith('"'):
+        return raw[1:-1].replace('""', '"')
+    return raw
+
+
 def endemism(
     region: str,
     range_cells: Optional[int],
@@ -319,7 +327,7 @@ class SpeciesMap:
                 out.append(
                     {
                         "id": hid,
-                        "name": name,
+                        "name": place_name(name),
                         "lat": float(lat),
                         "lon": float(lon),
                         "checklists": int(n),
@@ -510,7 +518,7 @@ class SpeciesMap:
                     "observers_effective": round(float(obs_eff), 1),
                     "observers_found": int(obs_det),
                     "support": tier,
-                    "name": hotspot,
+                    "name": place_name(hotspot),
                     "hotspot_id": hid,
                     "hotspots": int(hotspots or 0),
                     "area": county,

@@ -9,7 +9,14 @@ import duckdb
 import pytest
 from fastapi.testclient import TestClient
 
-from cloaca.species_map import SpeciesMap, endemism, support, wilson, window
+from cloaca.species_map import (
+    SpeciesMap,
+    endemism,
+    place_name,
+    support,
+    wilson,
+    window,
+)
 
 # (cy, cx, n, observers, obs_eff, hotspot, hotspot_id, county, k for the tody, k observers)
 DAY_CELLS = [
@@ -400,3 +407,9 @@ def test_missing_files_answer_503_then_recover(tmp_path, monkeypatch):
         client.get("/v1/species_map/species", params={"region": "PR"}).status_code
         == 200
     )
+
+
+def test_place_names_lose_their_csv_quoting():
+    assert place_name('"Museum--""Back Forty"""') == 'Museum--"Back Forty"'
+    assert place_name("Cobbs Hill Park") == "Cobbs Hill Park"
+    assert place_name(None) is None
