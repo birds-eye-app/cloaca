@@ -209,6 +209,35 @@ def test_ranking_is_by_reliability_not_by_count(client):
     assert by["Camuy"]["name"] is None
 
 
+def test_bigger_squares_sum_the_small_ones(client):
+    fine = client.get("/v1/species_map/cells?region=PR&species=purtod1").json()
+    assert fine["scale"] == 1 and fine["cell_deg"] == 0.02
+    assert all(c["squares"] == 1 for c in fine["cells"])
+
+    wide = client.get("/v1/species_map/cells?region=PR&species=purtod1&scale=5").json()
+    assert wide["scale"] == 5 and wide["cell_deg"] == 0.1
+    # rows 900-904 fall in one block, 905 (2 lists, never found) in the next and is dropped
+    assert len(wide["cells"]) == 1
+    block = wide["cells"][0]
+    assert (block["lat"], block["lon"]) == (18.0, -67.0)
+    # every square's lists count, including the 6-list one and the never-found one
+    assert block["checklists"] == 3000 + 600 + 6 + 640 + 200
+    assert block["found"] == 300 + 510 + 6 + 500
+    assert block["squares"] == 5 and block["squares_found"] == 4
+    assert block["name"] == "Popular Lagoon"  # the busiest hotspot in the block
+    assert block["observers"] == 400  # a floor: the best-covered square's
+    # the totals do not depend on the scale
+    assert wide["totals"]["checklists"] == fine["totals"]["checklists"]
+    assert wide["totals"]["found"] == fine["totals"]["found"]
+
+    assert (
+        client.get(
+            "/v1/species_map/cells?region=PR&species=purtod1&scale=3"
+        ).status_code
+        == 400
+    )
+
+
 def test_month_window_and_season(client):
     body = client.get(
         "/v1/species_map/cells",

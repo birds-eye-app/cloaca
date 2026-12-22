@@ -184,9 +184,9 @@ def species_map_species(region: str) -> Dict[str, Any]:
 
 @Cloaca_App.get("/v1/species_map/cells")
 def species_map_cells(
-    region: str, species: str, month: int = 0, period: str = "auto"
+    region: str, species: str, month: int = 0, period: str = "auto", scale: int = 1
 ) -> Dict[str, Any]:
-    return species_map.cells(region, species, month, period)
+    return species_map.cells(region, species, month, period, scale)
 
 
 @Cloaca_App.on_event("startup")
