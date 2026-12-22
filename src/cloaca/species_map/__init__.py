@@ -81,6 +81,11 @@ def wilson(k: float, n: float) -> Tuple[float, float]:
     return (max(0.0, (centre - half) / denom), min(1.0, (centre + half) / denom))
 
 
+# How many base squares on a side one returned square may cover: 1 is the data as built, the
+# others are for a map zoomed out too far to show 2 km squares.
+SCALES = (1, 5, 25)
+
+
 def support(n: int, obs_eff: float) -> str:
     if n >= STRONG_N and obs_eff >= STRONG_OBS:
         return "strong"
@@ -110,7 +115,7 @@ class SpeciesMap:
         self._mtimes: tuple = ()
         self.meta: Dict[str, Any] = {"ready": False}
         # a widespread species in a large region is tens of thousands of cells: keep few
-        self._cells = lru_cache(maxsize=16)(self._cells_uncached)
+        self._cells = lru_cache(maxsize=48)(self._cells_uncached)
         self._species = lru_cache(maxsize=64)(self._species_uncached)
 
     # --- loading ------------------------------------------------------------------------
@@ -222,7 +227,12 @@ class SpeciesMap:
         return {"region": region, "species": out}
 
     def cells(
-        self, region: str, species: str, month: int = 0, period: str = "auto"
+        self,
+        region: str,
+        species: str,
+        month: int = 0,
+        period: str = "auto",
+        scale: int = 1,
     ) -> Dict[str, Any]:
         reg = self._region(region)
         if not SPECIES_RE.match(species or ""):
@@ -231,11 +241,20 @@ class SpeciesMap:
             raise HTTPException(400, "month must be 0 (all year) or 1-12")
         if period not in ("auto", *PERIODS):
             raise HTTPException(400, "period must be auto, day or night")
-        return self._cells(region, species, month, period, reg["cell_deg"])
+        if scale not in SCALES:
+            raise HTTPException(400, f"scale must be one of {list(SCALES)}")
+        return self._cells(region, species, month, period, reg["cell_deg"], scale)
 
     def _cells_uncached(
-        self, region: str, species: str, month: int, period: str, cell_deg: float
+        self,
+        region: str,
+        species: str,
+        month: int,
+        period: str,
+        base_deg: float,
+        scale: int = 1,
     ) -> Dict[str, Any]:
+        cell_deg = round(base_deg * scale, 6)
         sp = self._query(
             "SELECT species_code, common_name, scientific_name, family, period "
             "FROM species WHERE region = ? AND species_code = ?",
@@ -247,12 +266,19 @@ class SpeciesMap:
         used = default_period if period == "auto" else period
 
         rows = self._query(
-            "SELECT c.cy, c.cx, c.n, coalesce(o.k, 0), c.observers, c.obs_eff, "
-            "coalesce(o.obs_det, 0), c.hotspot, c.hotspot_id, c.hotspots, c.county "
+            # With scale > 1 the squares are summed into blocks of scale x scale. Checklists and
+            # detections add up exactly, and every square's checklists are in the sum whether or
+            # not it would be shown on its own. Distinct observers do not add: the block gets
+            # its best-covered square's figures, a floor. Its name is its busiest hotspot's.
+            "SELECT CAST(floor(c.cy / ?) AS INTEGER) AS gy, CAST(floor(c.cx / ?) AS INTEGER) AS gx, "
+            "sum(c.n), sum(coalesce(o.k, 0)), max(c.observers), max(c.obs_eff), "
+            "max(coalesce(o.obs_det, 0)), arg_max(c.hotspot, c.n), arg_max(c.hotspot_id, c.n), "
+            "sum(c.hotspots), arg_max(c.county, c.n), count(*), "
+            "count(*) FILTER (WHERE coalesce(o.k, 0) > 0) "
             "FROM cells c LEFT JOIN (SELECT cy, cx, k, obs_det FROM obs WHERE region = ? "
             "AND species_code = ? AND period = ? AND month = ?) o USING (cy, cx) "
-            "WHERE c.region = ? AND c.period = ? AND c.month = ?",
-            [region, species, used, month, region, used, month],
+            "WHERE c.region = ? AND c.period = ? AND c.month = ? GROUP BY 1, 2",
+            [scale, scale, region, species, used, month, region, used, month],
         )
         cells = []
         total_n = total_k = 0
@@ -268,6 +294,8 @@ class SpeciesMap:
             hid,
             hotspots,
             county,
+            squares,
+            squares_found,
         ) in rows:
             total_n += n
             total_k += k
@@ -293,6 +321,9 @@ class SpeciesMap:
                     "hotspot_id": hid,
                     "hotspots": int(hotspots or 0),
                     "area": county,
+                    # how many base squares are in this one, and in how many the bird was found
+                    "squares": int(squares),
+                    "squares_found": int(squares_found),
                 }
             )
         cells.sort(
@@ -334,6 +365,7 @@ class SpeciesMap:
             "month": month,
             "months": window(month),
             "cell_deg": cell_deg,
+            "scale": scale,
             "totals": {
                 "checklists": int(total_n),
                 "found": int(total_k),
