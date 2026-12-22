@@ -64,6 +64,9 @@ IN_MEMORY = ("regions", "species")
 SPECIES_RE = re.compile(r"^[a-z0-9]{3,12}$")
 PERIODS = ("day", "night")
 FILES = ("regions", "cells", "obs", "species")
+# The same pair again per eBird hotspot instead of per square. Optional: tables built before
+# hotspots existed do not have them, and the map then simply has no pins.
+HOTSPOT_FILES = ("hot", "hot_obs")
 Z = 1.96  # 95 % interval
 STRONG_N, STRONG_OBS = 20, 3.0
 SOME_N, SOME_OBS = 5, 2.0
@@ -180,6 +183,8 @@ class SpeciesMap:
         # a widespread species in a large region is tens of thousands of cells: keep few
         self._cells = lru_cache(maxsize=48)(self._cells_uncached)
         self._species = lru_cache(maxsize=64)(self._species_uncached)
+        self._hotspots = lru_cache(maxsize=32)(self._hotspots_uncached)
+        self.has_hotspots = False
 
     # --- loading ------------------------------------------------------------------------
     def paths(self) -> Dict[str, str]:
@@ -190,7 +195,8 @@ class SpeciesMap:
         paths = self.paths()
         if not all(os.path.exists(p) for p in paths.values()):
             return self._con is not None
-        mtimes = tuple(os.path.getmtime(p) for p in paths.values())
+        # the hotspot pair is part of what "changed" means: it can arrive after the others
+        mtimes = tuple(os.path.getmtime(p) for p in paths.values()) + self._hot_mtimes()
         if self._con is not None and mtimes == self._mtimes:
             return True
         con = duckdb.connect()
@@ -198,6 +204,15 @@ class SpeciesMap:
         for name, path in paths.items():
             kind = "TABLE" if name in IN_MEMORY else "VIEW"
             con.execute(f"CREATE {kind} {name} AS SELECT * FROM read_parquet('{path}')")
+        hot = {
+            f: os.path.join(self.dir, f"species_map_{f}.parquet") for f in HOTSPOT_FILES
+        }
+        has_hotspots = all(os.path.exists(p) for p in hot.values())
+        if has_hotspots:
+            for name, path in hot.items():
+                con.execute(
+                    f"CREATE VIEW {name} AS SELECT * FROM read_parquet('{path}')"
+                )
         have = {r[0] for r in con.execute("DESCRIBE species").fetchall()}
         for column, kind in ENDEMIC_COLUMNS.items():
             if column not in have:
@@ -228,8 +243,10 @@ class SpeciesMap:
         ]
         with self._lock:
             old, self._con, self._mtimes = self._con, con, mtimes
+            self.has_hotspots = has_hotspots
             self.meta = {
                 "ready": True,
+                "hotspots": has_hotspots,
                 "regions": regions,
                 "support": {
                     "strong": {"checklists": STRONG_N, "observers": STRONG_OBS},
@@ -239,9 +256,91 @@ class SpeciesMap:
             }
             self._cells.cache_clear()
             self._species.cache_clear()
+            self._hotspots.cache_clear()
         if old is not None:
             old.close()
         return True
+
+    def _hot_mtimes(self) -> tuple:
+        paths = [
+            os.path.join(self.dir, f"species_map_{f}.parquet") for f in HOTSPOT_FILES
+        ]
+        if not all(os.path.exists(p) for p in paths):
+            return ()
+        return tuple(os.path.getmtime(p) for p in paths)
+
+    def hotspots(
+        self, region: str, species: str, month: int = 0, period: str = "auto"
+    ) -> Dict[str, Any]:
+        self._region(region)
+        if not SPECIES_RE.match(species or ""):
+            raise HTTPException(400, "bad species code")
+        if not 0 <= month <= 12:
+            raise HTTPException(400, "month must be 0 (all year) or 1-12")
+        if period not in ("auto", *PERIODS):
+            raise HTTPException(400, "period must be auto, day or night")
+        return self._hotspots(region, species, month, period)
+
+    def _hotspots_uncached(
+        self, region: str, species: str, month: int, period: str
+    ) -> Dict[str, Any]:
+        """The hotspots where the species was found, each with its own share of outings.
+
+        The same numbers and the same support rule as a square, over the standard outings filed
+        AT the hotspot. Hotspots where it was never found are left out: the squares already say
+        where it is absent, and a country has thousands of them.
+        """
+        sp = self._query(
+            "SELECT period FROM species WHERE region = ? AND species_code = ?",
+            [region, species],
+        )
+        if not sp:
+            raise HTTPException(404, f"{species} is not mapped in {region}")
+        used = sp[0][0] if period == "auto" else period
+        out: List[Dict[str, Any]] = []
+        if self.has_hotspots:
+            rows = self._query(
+                "SELECT h.locality_id, h.name, h.lat, h.lon, h.n, o.k, h.observers, h.obs_eff, "
+                "o.obs_det FROM (SELECT locality_id, k, obs_det FROM hot_obs WHERE region = ? "
+                "AND species_code = ? AND period = ? AND month = ?) o JOIN hot h "
+                "USING (locality_id) WHERE h.region = ? AND h.period = ? AND h.month = ?",
+                [region, species, used, month, region, used, month],
+            )
+            for hid, name, lat, lon, n, k, observers, obs_eff, obs_det in rows:
+                low, high = wilson(k, n)
+                out.append(
+                    {
+                        "id": hid,
+                        "name": name,
+                        "lat": float(lat),
+                        "lon": float(lon),
+                        "checklists": int(n),
+                        "found": int(k),
+                        "frequency": round(k / n, 4),
+                        "low": round(low, 4),
+                        "high": round(high, 4),
+                        "observers": int(observers),
+                        "observers_effective": round(float(obs_eff), 1),
+                        "observers_found": int(obs_det),
+                        "support": support(n, obs_eff),
+                    }
+                )
+            out.sort(
+                key=lambda h: (h["support"] == "thin", -h["low"], -h["checklists"])
+            )
+            rank = 0
+            for h in out:
+                if h["support"] != "thin":
+                    rank += 1
+                    h["rank"] = rank
+        return {
+            "region": region,
+            "species": species,
+            "period": used,
+            "month": month,
+            "available": self.has_hotspots,
+            "hotspots": out,
+        }
 
     def _query(self, sql: str, params: Optional[list] = None) -> List[tuple]:
         if self._con is None and not self.reload_if_changed():

@@ -290,6 +290,51 @@ def test_species_carry_endemism_when_the_tables_have_it(tmp_path, monkeypatch):
     assert sm.cells("PR", "purtod1")["species"]["endemic"]["place"] == "PR"
 
 
+def test_hotspots_are_optional_and_ranked_like_squares(tmp_path, monkeypatch):
+    make_tables(tmp_path)
+    sm = SpeciesMap(str(tmp_path))
+    none = sm.hotspots("PR", "purtod1")
+    assert none["available"] is False and none["hotspots"] == []
+    assert sm.meta["hotspots"] is False
+
+    con = duckdb.connect()
+    con.execute(
+        f"""COPY (SELECT * FROM (VALUES
+              ('PR','day',0,'L1','Popular Lagoon',18.01,-67.0,3000,400,120.0),
+              ('PR','day',0,'L2','Dry Forest',18.03,-67.0,600,300,90.0),
+              ('PR','day',0,'L9','Quiet Trail',18.05,-67.0,6,5,4.5),
+              ('PR','day',0,'L5','Salt Flats',18.09,-67.0,200,80,30.0))
+              t(region, period, month, locality_id, name, lat, lon, n, observers, obs_eff))
+            TO '{tmp_path}/species_map_hot.parquet' (FORMAT parquet)"""
+    )
+    con.execute(
+        f"""COPY (SELECT * FROM (VALUES
+              ('PR','purtod1','day',0,'L1',300,150),
+              ('PR','purtod1','day',0,'L2',510,260),
+              ('PR','purtod1','day',0,'L9',6,5))
+              t(region, species_code, period, month, locality_id, k, obs_det))
+            TO '{tmp_path}/species_map_hot_obs.parquet' (FORMAT parquet)"""
+    )
+    # the pair arriving later is picked up without a restart
+    assert sm.reload_if_changed()
+    got = sm.hotspots("PR", "purtod1")
+    assert got["available"] is True and sm.meta["hotspots"] is True
+    names = [h["name"] for h in got["hotspots"]]
+    # by the lower bound, as for squares: 85 % of 600 beats 6 of 6 beats 10 % of 3000;
+    # the hotspot where it was never found is not a pin
+    assert names == ["Dry Forest", "Quiet Trail", "Popular Lagoon"]
+    top = got["hotspots"][0]
+    assert (top["found"], top["checklists"], top["support"], top["rank"]) == (
+        510,
+        600,
+        "strong",
+        1,
+    )
+    assert got["hotspots"][1]["support"] == "some"
+    with pytest.raises(Exception):
+        sm.hotspots("PR", "nosuch1")
+
+
 def test_month_window_and_season(client):
     body = client.get(
         "/v1/species_map/cells",
