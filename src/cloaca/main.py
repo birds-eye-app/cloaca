@@ -21,8 +21,10 @@ from cloaca.api.get_popular_hotspots import get_popular_hotspots_api
 from cloaca.api.upload_lifers_csv import UploadLifersResponse, upload_lifers_csv
 from cloaca.big_days import big_days
 from cloaca.parsing.parsing_helpers import Lifer, LocationToLifers
+from cloaca.species_map import species_map
 
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi_utilities import repeat_every
 
 
@@ -40,6 +42,9 @@ Cloaca_App.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# A species-map or leaderboard response is a few hundred KB of repetitive JSON; ~10x smaller gzipped.
+Cloaca_App.add_middleware(GZipMiddleware, minimum_size=2000)
 
 is_dev = False
 if env := os.getenv("ENVIRONMENT"):
@@ -161,6 +166,37 @@ def big_days_top(
     limit: int = 50,
 ) -> Dict[str, Any]:
     return big_days.top(region, year, month, include_shared, event, limit)
+
+
+# Species map (Birds Eye's "Find a species" layer): where in a region a species is most reliably
+# found, from four small Parquet files in SPECIES_MAP_DIR. See cloaca/species_map/__init__.py
+# for what the numbers mean and which misleading indicators they are built to avoid.
+@Cloaca_App.get("/v1/species_map/meta")
+def species_map_meta() -> Dict[str, Any]:
+    species_map.reload_if_changed()
+    return species_map.meta
+
+
+@Cloaca_App.get("/v1/species_map/species")
+def species_map_species(region: str) -> Dict[str, Any]:
+    return species_map.species(region)
+
+
+@Cloaca_App.get("/v1/species_map/cells")
+def species_map_cells(
+    region: str, species: str, month: int = 0, period: str = "auto"
+) -> Dict[str, Any]:
+    return species_map.cells(region, species, month, period)
+
+
+@Cloaca_App.on_event("startup")
+@repeat_every(seconds=60 * 30)  # picks up new files without a restart
+async def load_species_map():
+    try:
+        if not species_map.reload_if_changed():
+            print(f"species map: no tables in {species_map.dir} yet")
+    except Exception as e:
+        print(f"species map: load failed: {e}")
 
 
 @Cloaca_App.on_event("startup")
