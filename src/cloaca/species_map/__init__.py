@@ -40,6 +40,19 @@ all applied here rather than left to the page:
 Sensitive species are withheld from the source dataset and so never appear here: a species
 missing from /species is "not mappable", not "not present".
 
+TWO LAYOUTS. The files above are every region in one set (`species_map_<table>.parquet`).
+Past a handful of regions that stops working: every region would be rewritten to add one, and
+the species table would no longer fit in memory. So the same tables may instead be split by
+region:
+
+  species_map/regions.parquet           the index: one row per region that is ready to serve
+  species_map/<REGION>/<table>.parquet  species, cells, obs and (optionally) hot, hot_obs
+
+When the index exists it wins. Only the index is held in memory; a request reads its own
+region's files and nothing else, so the cost of a request does not grow with the number of
+regions. The index is written last by whoever places the files, and its change of mtime is what
+drops the caches here.
+
 Fixed, parameterised queries only; codes are regex-checked. The files may be absent (new
 deployment, or a release not built yet): every endpoint answers 503 until they appear, and the
 loader re-checks on cloaca's periodic timer so new files are picked up without a restart.
@@ -201,13 +214,53 @@ class SpeciesMap:
         self._species = lru_cache(maxsize=64)(self._species_uncached)
         self._hotspots = lru_cache(maxsize=32)(self._hotspots_uncached)
         self.has_hotspots = False
+        self._split = False  # the one-directory-per-region layout
+        self._hot_regions: frozenset = frozenset()
 
     # --- loading ------------------------------------------------------------------------
     def paths(self) -> Dict[str, str]:
         return {f: os.path.join(self.dir, f"species_map_{f}.parquet") for f in FILES}
 
+    def _split_dir(self) -> str:
+        return os.path.join(self.dir, "species_map")
+
+    def _t(self, table: str, region: str) -> str:
+        """What to select `table` from for `region`. Callers have checked `region` against
+        the loaded regions, so it is safe to put in a path."""
+        if not self._split:
+            return table
+        path = os.path.join(self._split_dir(), region, f"{table}.parquet")
+        return f"read_parquet('{path}')"
+
+    def _has_hot(self, region: str) -> bool:
+        return region in self._hot_regions if self._split else self.has_hotspots
+
+    def _reload_split(self, index: str) -> bool:
+        mtimes = ("split", os.path.getmtime(index))
+        if self._con is not None and mtimes == self._mtimes:
+            return True
+        con = duckdb.connect()
+        con.execute("SET memory_limit='256MB'; SET threads=2;")
+        con.execute(f"CREATE TABLE regions AS SELECT * FROM read_parquet('{index}')")
+        regions = self._regions_meta(con)
+        hot = frozenset(
+            r["code"]
+            for r in regions
+            if all(
+                os.path.exists(
+                    os.path.join(self._split_dir(), r["code"], f"{f}.parquet")
+                )
+                for f in HOTSPOT_FILES
+            )
+        )
+        self._install(con, mtimes, regions, bool(hot), split=True, hot_regions=hot)
+        return True
+
     def reload_if_changed(self) -> bool:
         """(Re)open the files if they appeared or changed. Returns whether data is ready."""
+        index = os.path.join(self._split_dir(), "regions.parquet")
+        if os.path.exists(index):
+            return self._reload_split(index)
         paths = self.paths()
         if not all(os.path.exists(p) for p in paths.values()):
             return self._con is not None
@@ -233,7 +286,12 @@ class SpeciesMap:
         for column, kind in ENDEMIC_COLUMNS.items():
             if column not in have:
                 con.execute(f"ALTER TABLE species ADD COLUMN {column} {kind}")
-        regions = [
+        self._install(con, mtimes, self._regions_meta(con), has_hotspots)
+        return True
+
+    @staticmethod
+    def _regions_meta(con: duckdb.DuckDBPyConnection) -> List[Dict[str, Any]]:
+        return [
             {
                 "code": r[0],
                 "name": r[1],
@@ -257,9 +315,20 @@ class SpeciesMap:
                 "west, east FROM regions ORDER BY name"
             ).fetchall()
         ]
+
+    def _install(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        mtimes: tuple,
+        regions: List[Dict[str, Any]],
+        has_hotspots: bool,
+        split: bool = False,
+        hot_regions: frozenset = frozenset(),
+    ) -> None:
         with self._lock:
             old, self._con, self._mtimes = self._con, con, mtimes
             self.has_hotspots = has_hotspots
+            self._split, self._hot_regions = split, hot_regions
             self.meta = {
                 "ready": True,
                 "hotspots": has_hotspots,
@@ -275,7 +344,6 @@ class SpeciesMap:
             self._hotspots.cache_clear()
         if old is not None:
             old.close()
-        return True
 
     def _hot_mtimes(self) -> tuple:
         paths = [
@@ -307,18 +375,18 @@ class SpeciesMap:
         where it is absent, and a country has thousands of them.
         """
         sp = self._query(
-            "SELECT period FROM species WHERE region = ? AND species_code = ?",
+            f"SELECT period FROM {self._t('species', region)} WHERE region = ? AND species_code = ?",
             [region, species],
         )
         if not sp:
             raise HTTPException(404, f"{species} is not mapped in {region}")
         used = sp[0][0] if period == "auto" else period
         out: List[Dict[str, Any]] = []
-        if self.has_hotspots:
+        if self._has_hot(region):
             rows = self._query(
                 "SELECT h.locality_id, h.name, h.lat, h.lon, h.n, o.k, h.observers, h.obs_eff, "
-                "o.obs_det FROM (SELECT locality_id, k, obs_det FROM hot_obs WHERE region = ? "
-                "AND species_code = ? AND period = ? AND month = ?) o JOIN hot h "
+                f"o.obs_det FROM (SELECT locality_id, k, obs_det FROM {self._t('hot_obs', region)} WHERE region = ? "
+                f"AND species_code = ? AND period = ? AND month = ?) o JOIN {self._t('hot', region)} h "
                 "USING (locality_id) WHERE h.region = ? AND h.period = ? AND h.month = ?",
                 [region, species, used, month, region, used, month],
             )
@@ -342,7 +410,12 @@ class SpeciesMap:
                     }
                 )
             out.sort(
-                key=lambda h: (h["support"] == "thin", -h["low"], -h["checklists"])
+                key=lambda h: (
+                    h["support"] == "thin",
+                    -h["low"],
+                    -h["checklists"],
+                    h["id"],
+                )
             )
             rank = 0
             for h in out:
@@ -354,7 +427,7 @@ class SpeciesMap:
             "species": species,
             "period": used,
             "month": month,
-            "available": self.has_hotspots,
+            "available": self._has_hot(region),
             "hotspots": out,
         }
 
@@ -363,7 +436,11 @@ class SpeciesMap:
             raise HTTPException(503, "species map tables are not available yet")
         assert self._con is not None
         # cursors make concurrent requests safe on one connection
-        return self._con.cursor().execute(sql, params or []).fetchall()
+        try:
+            return self._con.cursor().execute(sql, params or []).fetchall()
+        except duckdb.IOException:
+            # a region in the index whose files are not (or not yet) all in place
+            raise HTTPException(503, "species map tables are being updated")
 
     def _region(self, code: str) -> Dict[str, Any]:
         if not REGION_RE.match(code or ""):
@@ -384,7 +461,7 @@ class SpeciesMap:
             "SELECT species_code, common_name, scientific_name, family, period, "
             "k_day, n_day, cells_day, k_night, n_night, cells_night, "
             "range_cells, region_share, country_share, exotic_share "
-            "FROM species WHERE region = ? ORDER BY taxon_order",
+            f"FROM {self._t('species', region)} WHERE region = ? ORDER BY taxon_order",
             [region],
         )
         out = []
@@ -458,7 +535,7 @@ class SpeciesMap:
         sp = self._query(
             "SELECT species_code, common_name, scientific_name, family, period, "
             "range_cells, region_share, country_share, exotic_share "
-            "FROM species WHERE region = ? AND species_code = ?",
+            f"FROM {self._t('species', region)} WHERE region = ? AND species_code = ?",
             [region, species],
         )
         if not sp:
@@ -476,7 +553,7 @@ class SpeciesMap:
             "max(coalesce(o.obs_det, 0)), arg_max(c.hotspot, c.n), arg_max(c.hotspot_id, c.n), "
             "sum(c.hotspots), arg_max(c.county, c.n), count(*), "
             "count(*) FILTER (WHERE coalesce(o.k, 0) > 0) "
-            "FROM cells c LEFT JOIN (SELECT cy, cx, k, obs_det FROM obs WHERE region = ? "
+            f"FROM {self._t('cells', region)} c LEFT JOIN (SELECT cy, cx, k, obs_det FROM {self._t('obs', region)} WHERE region = ? "
             "AND species_code = ? AND period = ? AND month = ?) o USING (cy, cx) "
             "WHERE c.region = ? AND c.period = ? AND c.month = ? GROUP BY 1, 2",
             [scale, scale, region, species, used, month, region, used, month],
@@ -533,6 +610,9 @@ class SpeciesMap:
                 c["support"] == "thin",
                 -c["low"],
                 -c["checklists"],
+                # exact ties: a fixed order, whatever order the rows were stored in
+                c["lat"],
+                c["lon"],
             )
         )
         rank = 0
@@ -546,8 +626,8 @@ class SpeciesMap:
             m: (n, k)
             for m, n, k in self._query(
                 "SELECT c.month, c.n, coalesce(o.k, 0) FROM "
-                "(SELECT month, sum(n) AS n FROM cells WHERE region = ? AND period = ? "
-                "AND month > 0 GROUP BY 1) c LEFT JOIN (SELECT month, sum(k) AS k FROM obs "
+                f"(SELECT month, sum(n) AS n FROM {self._t('cells', region)} WHERE region = ? AND period = ? "
+                f"AND month > 0 GROUP BY 1) c LEFT JOIN (SELECT month, sum(k) AS k FROM {self._t('obs', region)} "
                 "WHERE region = ? AND species_code = ? AND period = ? AND month > 0 "
                 "GROUP BY 1) o USING (month)",
                 [region, used, region, species, used],
