@@ -7,6 +7,7 @@ well-covered cell where it was never found, and a barely visited one.
 
 import duckdb
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from cloaca.species_map import (
@@ -413,3 +414,75 @@ def test_place_names_lose_their_csv_quoting():
     assert place_name('"Museum--""Back Forty"""') == 'Museum--"Back Forty"'
     assert place_name("Cobbs Hill Park") == "Cobbs Hill Park"
     assert place_name(None) is None
+
+
+def split_by_region(directory):
+    """The same tables again, laid out one directory per region."""
+    con = duckdb.connect()
+    base = directory / "species_map"
+    base.mkdir()
+    regions = [
+        r[0]
+        for r in con.execute(
+            f"SELECT region FROM '{directory}/species_map_regions.parquet'"
+        ).fetchall()
+    ]
+    # a split build always carries the world-range columns; the fixture's species table has none
+    extra = (
+        ", NULL::BIGINT AS range_cells, NULL::DOUBLE AS region_share, "
+        "NULL::DOUBLE AS country_share, NULL::DOUBLE AS exotic_share"
+    )
+    for region in regions:
+        (base / region).mkdir()
+        for name in ("species", "cells", "obs", "hot", "hot_obs"):
+            src = directory / f"species_map_{name}.parquet"
+            if src.exists():
+                con.execute(
+                    f"COPY (SELECT *{extra if name == 'species' else ''} FROM '{src}' WHERE region = '{region}') "
+                    f"TO '{base}/{region}/{name}.parquet' (FORMAT parquet)"
+                )
+    con.execute(
+        f"COPY (SELECT * FROM '{directory}/species_map_regions.parquet') "
+        f"TO '{base}/regions.parquet' (FORMAT parquet)"
+    )
+    return regions
+
+
+def test_tables_split_by_region_answer_the_same(tmp_path):
+    make_tables(tmp_path)
+    whole = SpeciesMap(str(tmp_path))
+    whole.reload_if_changed()
+    code = whole.species("PR")["species"][0]["code"]
+    want = (
+        whole.meta["regions"],
+        whole.species("PR"),
+        whole.cells("PR", code),
+        whole.cells("PR", code, month=5, scale=5),
+        whole.hotspots("PR", code),
+    )
+    split_by_region(tmp_path)
+    # only the split layout is left: nothing can be answered from the single files
+    for f in tmp_path.glob("species_map_*.parquet"):
+        f.unlink()
+    split = SpeciesMap(str(tmp_path))
+    assert split.reload_if_changed()
+    got = (
+        split.meta["regions"],
+        split.species("PR"),
+        split.cells("PR", code),
+        split.cells("PR", code, month=5, scale=5),
+        split.hotspots("PR", code),
+    )
+    assert got == want
+    assert split.meta["hotspots"] is False
+
+
+def test_split_region_missing_its_files_answers_503(tmp_path):
+    make_tables(tmp_path)
+    split_by_region(tmp_path)
+    (tmp_path / "species_map" / "PR" / "obs.parquet").unlink()
+    sm = SpeciesMap(str(tmp_path))
+    code = sm.species("PR")["species"][0]["code"]
+    with pytest.raises(HTTPException) as e:
+        sm.cells("PR", code)
+    assert e.value.status_code == 503
