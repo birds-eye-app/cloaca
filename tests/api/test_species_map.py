@@ -486,3 +486,30 @@ def test_split_region_missing_its_files_answers_503(tmp_path):
     with pytest.raises(HTTPException) as e:
         sm.cells("PR", code)
     assert e.value.status_code == 503
+
+
+def test_locate_finds_the_region_of_the_nearest_surveyed_square(client):
+    meta = client.get("/v1/species_map/meta").json()
+    region = meta["regions"][0]
+    code = client.get(f"/v1/species_map/species?region={region['code']}").json()[
+        "species"
+    ][0]["code"]
+    cell = client.get(
+        f"/v1/species_map/cells?region={region['code']}&species={code}"
+    ).json()["cells"][0]
+    deg = region["cell_deg"]
+    # inside a surveyed square
+    inside = client.get(
+        f"/v1/species_map/locate?latitude={cell['lat'] + deg / 2}&longitude={cell['lon'] + deg / 2}"
+    ).json()
+    assert inside == {
+        "region": region["code"],
+        "name": region["name"],
+        "area": cell["area"],
+    }
+    # far from every square: nothing mapped there
+    nowhere = client.get("/v1/species_map/locate?latitude=-60&longitude=100").json()
+    assert nowhere == {"region": None, "name": None, "area": None}
+    assert (
+        client.get("/v1/species_map/locate?latitude=95&longitude=0").status_code == 400
+    )

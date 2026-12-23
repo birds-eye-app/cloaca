@@ -176,6 +176,14 @@ def endemism(
     }
 
 
+# locate(): how many squares away from a surveyed one a point may be and still count as covered
+# (5 squares of 0.02 degrees is about 11 km). Wide on purpose: in thinly birded country the
+# surveyed squares are far apart, and "no data here" flickering on and off while the map is
+# dragged across one region is worse than claiming a strip just outside a border.
+LOCATE_REACH = 5
+# A region's bbox holds 99 % of its checklists, not its border: look this far outside it too.
+LOCATE_PAD_DEG = 1.0
+
 # How many base squares on a side one returned square may cover: 1 is the data as built, the
 # others are for a map zoomed out too far to show 2 km squares.
 SCALES = (1, 5, 25)
@@ -213,6 +221,7 @@ class SpeciesMap:
         self._cells = lru_cache(maxsize=48)(self._cells_uncached)
         self._species = lru_cache(maxsize=64)(self._species_uncached)
         self._hotspots = lru_cache(maxsize=32)(self._hotspots_uncached)
+        self._locate = lru_cache(maxsize=4096)(self._locate_uncached)
         self.has_hotspots = False
         self._split = False  # the one-directory-per-region layout
         self._hot_regions: frozenset = frozenset()
@@ -342,6 +351,7 @@ class SpeciesMap:
             self._cells.cache_clear()
             self._species.cache_clear()
             self._hotspots.cache_clear()
+            self._locate.cache_clear()
         if old is not None:
             old.close()
 
@@ -452,6 +462,56 @@ class SpeciesMap:
         raise HTTPException(404, f"no species map for region {code}")
 
     # --- endpoints ----------------------------------------------------------------------
+    def locate(self, lat: float, lon: float) -> Dict[str, Any]:
+        """Which mapped region a point is in, so a map can follow where it is looking.
+
+        There are no borders here, only surveyed squares, so "in" means: the region owning the
+        nearest surveyed square within LOCATE_REACH squares of the point. `region` is None where
+        nothing is mapped (the sea, or a region not built yet). `area` is that square's county.
+        """
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise HTTPException(400, "bad coordinates")
+        self._query("SELECT 1")  # 503 when nothing is loaded
+        # answers are per 0.01 degree (about 1 km), which is also what makes them cacheable
+        return self._locate(round(lat, 2), round(lon, 2))
+
+    def _locate_uncached(self, lat: float, lon: float) -> Dict[str, Any]:
+        best: Optional[tuple] = None
+        for r in self.meta.get("regions", []):
+            west, south, east, north = r["bbox"]
+            if not (
+                south - LOCATE_PAD_DEG <= lat <= north + LOCATE_PAD_DEG
+                and west - LOCATE_PAD_DEG <= lon <= east + LOCATE_PAD_DEG
+            ):
+                continue
+            cy, cx = math.floor(lat / r["cell_deg"]), math.floor(lon / r["cell_deg"])
+            rows = self._query(
+                "SELECT (cy - ?) * (cy - ?) + (cx - ?) * (cx - ?) AS d, n, county "
+                f"FROM {self._t('cells', r['code'])} WHERE region = ? AND period = 'day' "
+                "AND month = 0 AND cy BETWEEN ? AND ? AND cx BETWEEN ? AND ? "
+                "ORDER BY d, n DESC LIMIT 1",
+                [
+                    cy,
+                    cy,
+                    cx,
+                    cx,
+                    r["code"],
+                    cy - LOCATE_REACH,
+                    cy + LOCATE_REACH,
+                    cx - LOCATE_REACH,
+                    cx + LOCATE_REACH,
+                ],
+            )
+            if rows:
+                d, n, county = rows[0]
+                # nearest square wins; between regions equally near, the better surveyed one
+                candidate = (d, -n, r["code"], r["name"], county)
+                if best is None or candidate < best:
+                    best = candidate
+        if best is None:
+            return {"region": None, "name": None, "area": None}
+        return {"region": best[2], "name": best[3], "area": best[4]}
+
     def species(self, region: str) -> Dict[str, Any]:
         self._region(region)
         return self._species(region)
