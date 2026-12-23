@@ -197,6 +197,12 @@ def species_map_meta() -> Dict[str, Any]:
     return species_map.meta
 
 
+# Which mapped region a point is in (or none), for a map that follows where it is looking.
+@Cloaca_App.get("/v1/species_map/locate")
+def species_map_locate(latitude: float, longitude: float) -> Dict[str, Any]:
+    return species_map.locate(latitude, longitude)
+
+
 @Cloaca_App.get("/v1/species_map/species")
 def species_map_species(region: str) -> Dict[str, Any]:
     return species_map.species(region)
