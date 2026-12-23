@@ -513,3 +513,18 @@ def test_locate_finds_the_region_of_the_nearest_surveyed_square(client):
     assert (
         client.get("/v1/species_map/locate?latitude=95&longitude=0").status_code == 400
     )
+    # 20 squares (about 44 km) north of a surveyed one: out of reach by default, in reach for
+    # a map that is looking from further out
+    top = max(
+        client.get(
+            f"/v1/species_map/cells?region={region['code']}&species={code}"
+        ).json()["cells"],
+        key=lambda c: c["lat"],
+    )
+    far = f"latitude={top['lat'] + 20 * deg}&longitude={top['lon']}"
+    assert client.get(f"/v1/species_map/locate?{far}").json()["region"] is None
+    assert (
+        client.get(f"/v1/species_map/locate?{far}&reach_km=80").json()["region"]
+        == region["code"]
+    )
+    assert client.get(f"/v1/species_map/locate?{far}&reach_km=-1").status_code == 400

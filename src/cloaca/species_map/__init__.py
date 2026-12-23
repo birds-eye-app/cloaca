@@ -181,6 +181,12 @@ def endemism(
 # surveyed squares are far apart, and "no data here" flickering on and off while the map is
 # dragged across one region is worse than claiming a strip just outside a border.
 LOCATE_REACH = 5
+# A map looking at a whole country needs more: across thinly birded country (northern Mexico)
+# surveyed squares are tens of km apart, and from that far out "near what the map shows" is a
+# much bigger distance. The caller says how far it is willing to look; it is rounded up to one
+# of these (in squares, up to about 165 km) so that answers stay cacheable.
+LOCATE_REACHES = (5, 15, 40, 75)
+KM_PER_DEG = 111.0
 # A region's bbox holds 99 % of its checklists, not its border: look this far outside it too.
 LOCATE_PAD_DEG = 1.0
 
@@ -462,20 +468,27 @@ class SpeciesMap:
         raise HTTPException(404, f"no species map for region {code}")
 
     # --- endpoints ----------------------------------------------------------------------
-    def locate(self, lat: float, lon: float) -> Dict[str, Any]:
+    def locate(self, lat: float, lon: float, reach_km: float = 0) -> Dict[str, Any]:
         """Which mapped region a point is in, so a map can follow where it is looking.
 
         There are no borders here, only surveyed squares, so "in" means: the region owning the
-        nearest surveyed square within LOCATE_REACH squares of the point. `region` is None where
-        nothing is mapped (the sea, or a region not built yet). `area` is that square's county.
+        nearest surveyed square within reach of the point. `region` is None where nothing is
+        mapped (the sea, or a region not built yet). `area` is that square's county.
+
+        `reach_km` is how far the caller will look (a zoomed-out map passes more); the default
+        is LOCATE_REACH squares.
         """
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             raise HTTPException(400, "bad coordinates")
+        if not 0 <= reach_km <= 1000:
+            raise HTTPException(400, "bad reach")
         self._query("SELECT 1")  # 503 when nothing is loaded
         # answers are per 0.01 degree (about 1 km), which is also what makes them cacheable
-        return self._locate(round(lat, 2), round(lon, 2))
+        return self._locate(round(lat, 2), round(lon, 2), reach_km)
 
-    def _locate_uncached(self, lat: float, lon: float) -> Dict[str, Any]:
+    def _locate_uncached(
+        self, lat: float, lon: float, reach_km: float
+    ) -> Dict[str, Any]:
         best: Optional[tuple] = None
         for r in self.meta.get("regions", []):
             west, south, east, north = r["bbox"]
@@ -485,6 +498,8 @@ class SpeciesMap:
             ):
                 continue
             cy, cx = math.floor(lat / r["cell_deg"]), math.floor(lon / r["cell_deg"])
+            wanted = reach_km / (KM_PER_DEG * r["cell_deg"])
+            reach = next((n for n in LOCATE_REACHES if n >= wanted), LOCATE_REACHES[-1])
             rows = self._query(
                 "SELECT (cy - ?) * (cy - ?) + (cx - ?) * (cx - ?) AS d, n, county "
                 f"FROM {self._t('cells', r['code'])} WHERE region = ? AND period = 'day' "
@@ -496,10 +511,10 @@ class SpeciesMap:
                     cx,
                     cx,
                     r["code"],
-                    cy - LOCATE_REACH,
-                    cy + LOCATE_REACH,
-                    cx - LOCATE_REACH,
-                    cx + LOCATE_REACH,
+                    cy - reach,
+                    cy + reach,
+                    cx - reach,
+                    cx + reach,
                 ],
             )
             if rows:
