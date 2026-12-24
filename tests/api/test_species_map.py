@@ -15,6 +15,7 @@ from cloaca.species_map import (
     SizedCache,
     SpeciesMap,
     endemism,
+    frame_around,
     place_name,
     smallest_frame,
     support,
@@ -791,6 +792,20 @@ def test_smallest_frame_can_cross_the_date_line():
     assert smallest_frame([(166, 179), (-177, -175)]) == (166, 185)
     assert smallest_frame([(10, 20)]) == (10, 20)
     assert smallest_frame([(-10, 50), (0, 5)]) == (-10, 50)
+
+
+def test_a_country_is_framed_without_its_far_corners():
+    def region(code, checklists, *bbox):
+        return {"code": code, "checklists": checklists, "bbox": list(bbox)}
+
+    east = region("US-NY", 600, -80, 40, -72, 45)
+    west = region("US-CA", 380, -124, 32, -114, 42)
+    alaska = region("US-AK", 10, -172, 52, -131, 71)
+    hawaii = region("US-HI", 10, -160, 19, -155, 22)
+    assert frame_around([east, west, alaska, hawaii]) == (-124, 32, -72, 45)
+    # a far corner where a real share of the outings are is part of the country
+    assert frame_around([east, west, {**alaska, "checklists": 200}])[0] == -172
+    assert frame_around([alaska]) == (-172, 52, -131, 71)
 
 
 def test_sized_cache_drops_the_least_used_past_its_budget():

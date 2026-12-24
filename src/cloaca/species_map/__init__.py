@@ -224,9 +224,11 @@ BOUNDS_BLOCK = 50
 # large region is tens of thousands, a rare one a handful, so counting answers says little.
 CACHED_SQUARES = 120_000
 CACHED_PINS = 60_000
-# A country is framed by its best surveyed regions, down to this share of its outings: Hawaii
-# and Alaska are 1 % of the United States and would double the width of the map.
-FRAME_SHARE = 0.95
+# A country is framed without its far-off corners: up to this share of its outings may be left
+# out, a region at a time, where that takes at least a fifth off the area. Hawaii and Alaska are
+# 1 % of the United States' outings and would move the middle of the map to Canada.
+FRAME_LEAVES_OUT = 0.03
+FRAME_SAVES = 0.2
 
 # The lower end of the Wilson interval (see wilson()) of k / n, for ordering inside a query.
 LOW_SQL = (
@@ -253,6 +255,34 @@ def smallest_frame(spans: Iterable[Tuple[float, float]]) -> Tuple[float, float]:
     i = gaps.index(max(gaps))
     west, east = merged[(i + 1) % len(merged)][0], merged[i][1]
     return (west, east if east >= west else east + 360)
+
+
+def frame_around(regions: List[Dict[str, Any]]) -> Bounds:
+    """[west, south, east, north] of a country, from the frames of its regions."""
+
+    def around(parts: List[Dict[str, Any]]) -> Bounds:
+        west, east = smallest_frame((r["bbox"][0], r["bbox"][2]) for r in parts)
+        south = min(r["bbox"][1] for r in parts)
+        return (west, south, east, max(r["bbox"][3] for r in parts))
+
+    def area(frame: Bounds) -> float:
+        return (frame[2] - frame[0]) * (frame[3] - frame[1])
+
+    kept, frame = list(regions), around(regions)
+    spare = FRAME_LEAVES_OUT * sum(r["checklists"] for r in regions)
+    while len(kept) > 1:
+        options = []
+        for r in kept:
+            if r["checklists"] <= spare:
+                rest = [k for k in kept if k is not r]
+                options.append((area(around(rest)), r["code"], r, rest))
+        if not options:
+            break
+        smaller, _, left_out, rest = min(options, key=lambda o: o[:2])
+        if smaller > (1 - FRAME_SAVES) * area(frame):
+            break
+        kept, frame, spare = rest, around(rest), spare - left_out["checklists"]
+    return frame
 
 
 @dataclass(frozen=True)
@@ -475,12 +505,7 @@ class SpeciesMap:
             if len(parts) < 2:
                 continue
             total = sum(r["checklists"] for r in parts)
-            framed: List[Dict[str, Any]] = []
-            for r in sorted(parts, key=lambda r: -r["checklists"]):
-                if sum(f["checklists"] for f in framed) >= FRAME_SHARE * total:
-                    break
-                framed.append(r)
-            west, east = smallest_frame((r["bbox"][0], r["bbox"][2]) for r in framed)
+            frame = frame_around(parts)
             out.append(
                 {
                     **parts[0],
@@ -491,12 +516,7 @@ class SpeciesMap:
                     # the same people and species are in many of the parts
                     "observers": None,
                     "species": None,
-                    "bbox": [
-                        west,
-                        min(r["bbox"][1] for r in framed),
-                        round(east, 4),
-                        max(r["bbox"][3] for r in framed),
-                    ],
+                    "bbox": [round(v, 4) for v in frame],
                 }
             )
         return sorted(out, key=lambda c: c["name"])
