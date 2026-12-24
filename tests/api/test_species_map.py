@@ -10,10 +10,14 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from cloaca import species_map as species_map_module
 from cloaca.species_map import (
+    SizedCache,
     SpeciesMap,
     endemism,
+    frame_around,
     place_name,
+    smallest_frame,
     support,
     wilson,
     window,
@@ -54,13 +58,11 @@ DAY_CELLS = [
 
 def make_tables(directory, with_obs=True):
     con = duckdb.connect()
-    con.execute(
-        """CREATE TABLE regions AS SELECT 'PR' AS region, 'Puerto Rico' AS name,
+    con.execute("""CREATE TABLE regions AS SELECT 'PR' AS region, 'Puerto Rico' AS name,
            'relJul-2026' AS release, 2019 AS first_year, 2026 AS last_year, 0.02 AS cell_deg,
            20 AS min_minutes, 180 AS max_minutes, 5 AS max_km, 4448 AS checklists,
            4000 AS checklists_day, 700 AS observers, 6 AS cells, 2 AS species,
-           17.88 AS south, 18.54 AS north, -67.96 AS west, -65.22 AS east"""
-    )
+           17.88 AS south, 18.54 AS north, -67.96 AS west, -65.22 AS east""")
     con.execute(
         """CREATE TABLE cells (region VARCHAR, period VARCHAR, month TINYINT, cy INTEGER,
            cx INTEGER, n INTEGER, observers INTEGER, obs_eff FLOAT, hotspot VARCHAR,
@@ -102,15 +104,13 @@ def make_tables(directory, with_obs=True):
     )
     con.execute("INSERT INTO obs VALUES ('PR','prsowl','night',0,901,-3350,30,10)")
     con.execute("INSERT INTO obs VALUES ('PR','prsowl','day',0,901,-3350,12,8)")
-    con.execute(
-        """CREATE TABLE species AS SELECT * FROM (VALUES
+    con.execute("""CREATE TABLE species AS SELECT * FROM (VALUES
            ('PR','purtod1','Puerto Rican Tody','Todus mexicanus',100.0,'Todies',
             1316.0,4448.0,4.0,0.0,40.0,0.0,'day'),
            ('PR','prsowl','Puerto Rican Owl','Gymnasio nudipes',50.0,'Owls',
             12.0,4448.0,1.0,30.0,40.0,1.0,'night'))
            t(region, species_code, common_name, scientific_name, taxon_order, family,
-             k_day, n_day, cells_day, k_night, n_night, cells_night, period)"""
-    )
+             k_day, n_day, cells_day, k_night, n_night, cells_night, period)""")
     for name in ("regions", "cells", "species") + (("obs",) if with_obs else ()):
         con.execute(
             f"COPY {name} TO '{directory}/species_map_{name}.parquet' (FORMAT parquet)"
@@ -309,23 +309,19 @@ def test_hotspots_are_optional_and_ranked_like_squares(tmp_path, monkeypatch):
     assert sm.meta["hotspots"] is False
 
     con = duckdb.connect()
-    con.execute(
-        f"""COPY (SELECT * FROM (VALUES
+    con.execute(f"""COPY (SELECT * FROM (VALUES
               ('PR','day',0,'L1','Popular Lagoon',18.01,-67.0,3000,400,120.0),
               ('PR','day',0,'L2','Dry Forest',18.03,-67.0,600,300,90.0),
               ('PR','day',0,'L9','Quiet Trail',18.05,-67.0,6,5,4.5),
               ('PR','day',0,'L5','Salt Flats',18.09,-67.0,200,80,30.0))
               t(region, period, month, locality_id, name, lat, lon, n, observers, obs_eff))
-            TO '{tmp_path}/species_map_hot.parquet' (FORMAT parquet)"""
-    )
-    con.execute(
-        f"""COPY (SELECT * FROM (VALUES
+            TO '{tmp_path}/species_map_hot.parquet' (FORMAT parquet)""")
+    con.execute(f"""COPY (SELECT * FROM (VALUES
               ('PR','purtod1','day',0,'L1',300,150),
               ('PR','purtod1','day',0,'L2',510,260),
               ('PR','purtod1','day',0,'L9',6,5))
               t(region, species_code, period, month, locality_id, k, obs_det))
-            TO '{tmp_path}/species_map_hot_obs.parquet' (FORMAT parquet)"""
-    )
+            TO '{tmp_path}/species_map_hot_obs.parquet' (FORMAT parquet)""")
     # the pair arriving later is picked up without a restart
     assert sm.reload_if_changed()
     got = sm.hotspots("PR", "purtod1")
@@ -506,6 +502,12 @@ def test_locate_finds_the_region_of_the_nearest_surveyed_square(client):
         "region": region["code"],
         "name": region["name"],
         "area": cell["area"],
+        "country": region["code"],
+        "country_name": region["name"],
+        # tables without areas do not say which state or county this is
+        "state": None,
+        "state_name": None,
+        "county": None,
     }
     # far from every square: nothing mapped there
     nowhere = client.get("/v1/species_map/locate?latitude=-60&longitude=100").json()
@@ -528,3 +530,294 @@ def test_locate_finds_the_region_of_the_nearest_surveyed_square(client):
         == region["code"]
     )
     assert client.get(f"/v1/species_map/locate?{far}&reach_km=-1").status_code == 400
+
+
+# --- countries, states and counties -------------------------------------------------------
+
+
+def make_world(directory):
+    """Mexico as two regions (one per state, with counties) and Belize whole, in the layout and
+    columns of the worldwide tables. The jay is only in Oaxaca; one square lies astride the
+    border between the two states and has a row in each."""
+    con = duckdb.connect()
+    out = directory / "species_map"
+    # region, state, county, cy, cx, n, k of the jay, k of the owl (at night: n 40)
+    squares = [
+        ("MX-OAX", "MX-OAX", "MX-OAX-001", 850, -4830, 100, 50, 0),
+        ("MX-OAX", "MX-OAX", "MX-OAX-001", 851, -4830, 40, 30, 0),
+        ("MX-OAX", "MX-OAX", "MX-OAX-002", 860, -4835, 200, 0, 20),
+        ("MX-OAX", "MX-OAX", "MX-OAX-002", 870, -4840, 30, 3, 0),
+        ("MX-CHP", "MX-CHP", "MX-CHP-009", 870, -4840, 10, 1, 0),
+        ("MX-CHP", "MX-CHP", "MX-CHP-009", 840, -4650, 620, 0, 30),
+        ("BZ", "BZ-CY", None, 860, -4420, 300, 0, 0),
+        ("BZ", "BZ-TOL", None, 805, -4440, 100, 0, 25),
+    ]
+    con.execute(
+        "CREATE TABLE sq (region VARCHAR, state_code VARCHAR, county_code VARCHAR, "
+        "cy INTEGER, cx INTEGER, n INTEGER, jay INTEGER, owl INTEGER)"
+    )
+    con.executemany("INSERT INTO sq VALUES (?,?,?,?,?,?,?,?)", squares)
+    con.execute(
+        """CREATE TABLE cells AS SELECT region, period, CAST(month AS TINYINT) AS month, cy, cx,
+             CASE period WHEN 'day' THEN n ELSE 40 END AS n, 10 AS observers,
+             CAST(8 AS FLOAT) AS obs_eff, NULL::VARCHAR AS hotspot, NULL::VARCHAR AS hotspot_id,
+             0::BIGINT AS hotspots, coalesce(county_code, state_code) AS county,
+             state_code, county_code
+           FROM sq, (VALUES ('day'), ('night')) p(period), (VALUES (0), (3)) m(month)"""
+    )
+    con.execute("""CREATE TABLE obs AS
+           SELECT region, 'dwajay1' AS species_code, 'day' AS period, month::TINYINT AS month,
+                  cy, cx, jay::BIGINT AS k, 2::BIGINT AS obs_det
+             FROM sq, (VALUES (0), (3)) m(month) WHERE jay > 0
+           UNION ALL
+           SELECT region, 'motowl', 'night', month::TINYINT, cy, cx, owl::BIGINT, 2::BIGINT
+             FROM sq, (VALUES (0), (3)) m(month) WHERE owl > 0""")
+    con.execute("""CREATE TABLE species AS
+           WITH effort AS (SELECT region, sum(n) FILTER (WHERE period = 'day') AS n_day,
+                  sum(n) FILTER (WHERE period = 'night') AS n_night
+                  FROM cells WHERE month = 0 GROUP BY 1),
+                got AS (SELECT region, species_code,
+                  coalesce(sum(k) FILTER (WHERE period = 'day'), 0) AS k_day,
+                  count(*) FILTER (WHERE period = 'day') AS cells_day,
+                  coalesce(sum(k) FILTER (WHERE period = 'night'), 0) AS k_night,
+                  count(*) FILTER (WHERE period = 'night') AS cells_night
+                  FROM obs WHERE month = 0 GROUP BY 1, 2)
+           SELECT region, species_code,
+             CASE species_code WHEN 'dwajay1' THEN 'Dwarf Jay' ELSE 'Mottled Owl' END AS common_name,
+             'Genus species' AS scientific_name, 'Family' AS family,
+             CASE species_code WHEN 'dwajay1' THEN 2.0 ELSE 1.0 END AS taxon_order,
+             k_day, n_day, cells_day, k_night, n_night, cells_night,
+             CASE species_code WHEN 'dwajay1' THEN 'day' ELSE 'night' END AS period,
+             CASE species_code WHEN 'dwajay1' THEN 2 ELSE 900 END AS range_cells,
+             CASE WHEN species_code = 'dwajay1' AND region = 'MX-OAX' THEN 0.995 ELSE 0.005 END
+               AS region_share,
+             CASE species_code WHEN 'dwajay1' THEN 1.0 ELSE 0.3 END AS country_share,
+             0.0 AS exotic_share
+           FROM got JOIN effort USING (region)""")
+    con.execute(
+        """CREATE TABLE hot AS SELECT region, 'day' AS period, 0::TINYINT AS month,
+             'L' || cy || region AS locality_id, 'Spot ' || cy AS name,
+             (cy * 0.02 + 0.01)::FLOAT AS lat, (cx * 0.02 + 0.01)::FLOAT AS lon, n,
+             10 AS observers, 8::FLOAT AS obs_eff, state_code, county_code FROM sq"""
+    )
+    con.execute(
+        """CREATE TABLE hot_obs AS SELECT region, 'dwajay1' AS species_code, 'day' AS period,
+             0::TINYINT AS month, 'L' || cy || region AS locality_id, jay::BIGINT AS k,
+             2::BIGINT AS obs_det FROM sq WHERE jay > 0"""
+    )
+    for region in ("MX-OAX", "MX-CHP", "BZ"):
+        (out / region).mkdir(parents=True)
+        for table in ("cells", "obs", "species", "hot", "hot_obs"):
+            con.execute(
+                f"COPY (SELECT * FROM {table} WHERE region = '{region}') "
+                f"TO '{out}/{region}/{table}.parquet' (FORMAT parquet)"
+            )
+    con.execute(
+        f"""COPY (SELECT 'MX-OAX' AS region, 'MX-OAX-001' AS area, 'dwajay1' AS species_code,
+              0.992 AS share) TO '{out}/MX-OAX/area_share.parquet' (FORMAT parquet)"""
+    )
+    con.execute(f"""COPY (SELECT * FROM (VALUES
+              ('MX-OAX', 'state', 'MX-OAX', 'Oaxaca', 'MX', 370),
+              ('MX-OAX', 'county', 'MX-OAX-001', 'Ixtlán', 'MX-OAX', 140),
+              ('MX-OAX', 'county', 'MX-OAX-002', 'Centro', 'MX-OAX', 230),
+              ('MX-CHP', 'state', 'MX-CHP', 'Chiapas', 'MX', 630),
+              ('MX-CHP', 'county', 'MX-CHP-009', 'Arriaga', 'MX-CHP', 630),
+              ('BZ', 'state', 'BZ-CY', 'Cayo', 'BZ', 300),
+              ('BZ', 'state', 'BZ-TOL', 'Toledo', 'BZ', 100))
+              t(region, level, area, name, parent, checklists),
+              (SELECT 5 AS observers, 16.0 AS south, 17.5 AS north, -97.0 AS west, -93.0 AS east))
+            TO '{out}/areas.parquet' (FORMAT parquet)""")
+    con.execute(
+        f"""COPY (SELECT region, name, 'relJul-2026' AS release, 2019 AS first_year,
+              2026 AS last_year, 0.02 AS cell_deg, 20 AS min_minutes, 180 AS max_minutes,
+              5 AS max_km, checklists, 10 AS observers, 3 AS cells, 2 AS species,
+              south, north, west, east, country, country_name FROM (VALUES
+              ('MX-OAX', 'Oaxaca', 370, 16.0, 18.0, -98.0, -94.0, 'MX', 'Mexico'),
+              ('MX-CHP', 'Chiapas', 630, 15.0, 17.5, -94.0, -91.0, 'MX', 'Mexico'),
+              ('BZ', 'Belize', 400, 16.0, 18.5, -89.0, -88.0, 'BZ', 'Belize'))
+              t(region, name, checklists, south, north, west, east, country, country_name))
+            TO '{out}/regions.parquet' (FORMAT parquet)"""
+    )
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    make_world(tmp_path)
+    from cloaca import main
+
+    monkeypatch.setattr(main, "species_map", SpeciesMap(str(tmp_path)))
+    return TestClient(main.Cloaca_App)
+
+
+def get(client, path, **params):
+    response = client.get(f"/v1/species_map/{path}", params=params)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_meta_lists_the_countries_made_of_several_regions(world):
+    meta = get(world, "meta")
+    assert {r["code"]: r["country_name"] for r in meta["regions"]} == {
+        "BZ": "Belize",
+        "MX-CHP": "Mexico",
+        "MX-OAX": "Mexico",
+    }
+    (mexico,) = meta["countries"]
+    assert (mexico["code"], mexico["name"]) == ("MX", "Mexico")
+    assert mexico["checklists"] == 1000 and mexico["observers"] is None
+    assert mexico["bbox"] == [-98.0, 15.0, -91.0, 18.0]
+
+
+def test_areas_go_down_one_level_at_a_time(world):
+    def names(region):
+        return [a["name"] for a in get(world, "areas", region=region)["areas"]]
+
+    assert names("MX") == ["Chiapas", "Oaxaca"]
+    assert names("MX-OAX") == ["Centro", "Ixtlán"]
+    assert names("BZ") == ["Cayo", "Toledo"]
+    assert names("MX-OAX-001") == []
+
+
+def test_a_country_adds_up_its_regions(world):
+    owl, jay = get(world, "species", region="MX")["species"]
+    # the jay's 84 finds are over every outing in the country, whether or not its state has it
+    assert (jay["checklists"], jay["frequency"]) == (84, 0.084)
+    assert (owl["period"], owl["checklists"], owl["frequency"]) == ("night", 50, 0.2083)
+    assert jay["endemic"]["place"] == "MX" and jay["endemic"]["place_name"] == "Mexico"
+
+    body = get(world, "cells", region="MX", species="dwajay1")
+    assert body["totals"]["checklists"] == 1000 and body["totals"]["found"] == 84
+    assert body["scale"] == 1 and body["top"] is None and body["bounds"] is None
+    # the square astride the border is one square, with the outings of both sides
+    (astride,) = [c for c in body["cells"] if c["lat"] == 17.4]
+    assert (astride["checklists"], astride["found"], astride["squares"]) == (40, 4, 1)
+    season = {s["label"]: s["frequency"] for s in body["season"]}
+    assert season["Mar"] == 0.084 and season["Jul"] is None
+
+    pins = get(world, "hotspots", region="MX", species="dwajay1")["hotspots"]
+    assert [p["name"] for p in pins] == ["Spot 851", "Spot 850", "Spot 870", "Spot 870"]
+
+
+def test_a_county_is_part_of_its_region(world):
+    (jay,) = get(world, "species", region="MX-OAX-001")["species"]
+    assert (jay["checklists"], jay["frequency"], jay["cells"]) == (80, 0.5714, 2)
+    assert jay["endemic"]["place"] == "MX-OAX-001"
+    assert jay["endemic"]["place_name"] == "Ixtlán"
+    owl, jay = get(world, "species", region="MX-OAX-002")["species"]
+    assert owl["period"] == "night" and jay["frequency"] == round(3 / 230, 4)
+    # nearly all its records are in the other county: endemic to the country, not to this place
+    assert jay["endemic"]["place"] == "MX"
+
+    body = get(world, "cells", region="MX-OAX-001", species="dwajay1")
+    assert body["totals"]["checklists"] == 140 and len(body["cells"]) == 2
+    assert {s["label"]: s["frequency"] for s in body["season"]}["Mar"] == 0.5714
+    pins = get(world, "hotspots", region="MX-OAX-001", species="dwajay1")["hotspots"]
+    assert [p["name"] for p in pins] == ["Spot 851", "Spot 850"]
+
+
+def test_a_state_of_a_country_mapped_whole(world):
+    (owl,) = get(world, "species", region="BZ-TOL")["species"]
+    assert owl["frequency"] == 0.625
+    assert get(world, "species", region="BZ-CY")["species"] == []
+    assert (
+        world.get("/v1/species_map/cells?region=BZ-CY&species=motowl").status_code
+        == 404
+    )
+
+
+def test_too_many_squares_come_back_bigger_with_the_best_small_ones(world, monkeypatch):
+    fine = get(world, "cells", region="MX", species="dwajay1")
+    monkeypatch.setattr(species_map_module, "MAX_SQUARES", 4)
+    from cloaca import main
+
+    main.species_map._cells.clear()
+    body = get(world, "cells", region="MX", species="dwajay1")
+    assert body["scale"] == 5 and body["cell_deg"] == 0.1
+    assert body["totals"]["found"] == fine["totals"]["found"]
+    # the list is still of real places
+    ranked = [c for c in fine["cells"] if "rank" in c]
+    assert body["top"] == {"cell_deg": 0.02, "ranked": len(ranked), "cells": ranked}
+    # asked for bigger squares outright: they are what was asked for, nothing beside them
+    assert get(world, "cells", region="MX", species="dwajay1", scale=5)["top"] is None
+
+
+def test_bounds_give_the_small_squares_of_one_part(world):
+    body = get(
+        world,
+        "cells",
+        region="MX",
+        species="dwajay1",
+        bounds="-96.65,17.0,-96.55,17.05",
+    )
+    # widened to whole blocks of 50 squares (1 degree)
+    assert body["bounds"] == [-97.0, 17.0, -96.0, 18.0]
+    assert sorted(c["lat"] for c in body["cells"]) == [17.0, 17.02, 17.2, 17.4]
+    assert body["season"] == [] and body["top"] is None
+    pins = get(
+        world, "hotspots", region="MX", species="dwajay1", bounds="-93,16,-92,17"
+    )
+    assert pins["available"] is True and pins["hotspots"] == []
+    # west above east is a map across the date line
+    across = get(
+        world, "cells", region="MX", species="dwajay1", bounds="170,10,-90.5,20"
+    )
+    assert len(across["cells"]) == len(
+        get(world, "cells", region="MX", species="dwajay1")["cells"]
+    )
+    for bad in ("1,2,3", "a,b,c,d", "0,50,10,40", "-200,0,0,10", "nan,0,1,1"):
+        assert (
+            world.get(
+                f"/v1/species_map/cells?region=MX&species=dwajay1&bounds={bad}"
+            ).status_code
+            == 400
+        )
+
+
+def test_locate_names_every_level(world):
+    got = get(world, "locate", latitude=17.01, longitude=-96.59)
+    assert got["region"] == "MX-OAX" and got["name"] == "Oaxaca"
+    assert (got["country"], got["country_name"]) == ("MX", "Mexico")
+    assert (got["state"], got["county"]) == ("MX-OAX", "MX-OAX-001")
+    belize = get(world, "locate", latitude=16.11, longitude=-88.79)
+    assert (belize["region"], belize["state"], belize["state_name"]) == (
+        "BZ",
+        "BZ-TOL",
+        "Toledo",
+    )
+    assert belize["county"] is None
+
+
+def test_smallest_frame_can_cross_the_date_line():
+    assert smallest_frame([(-98, -94), (-94, -91)]) == (-98, -91)
+    assert smallest_frame([(166, 179), (-177, -175)]) == (166, 185)
+    assert smallest_frame([(10, 20)]) == (10, 20)
+    assert smallest_frame([(-10, 50), (0, 5)]) == (-10, 50)
+
+
+def test_a_country_is_framed_without_its_far_corners():
+    def region(code, checklists, *bbox):
+        return {"code": code, "checklists": checklists, "bbox": list(bbox)}
+
+    east = region("US-NY", 600, -80, 40, -72, 45)
+    west = region("US-CA", 380, -124, 32, -114, 42)
+    alaska = region("US-AK", 10, -172, 52, -131, 71)
+    hawaii = region("US-HI", 10, -160, 19, -155, 22)
+    assert frame_around([east, west, alaska, hawaii]) == (-124, 32, -72, 45)
+    # a far corner where a real share of the outings are is part of the country
+    assert frame_around([east, west, {**alaska, "checklists": 200}])[0] == -172
+    assert frame_around([alaska]) == (-172, 52, -131, 71)
+
+
+def test_sized_cache_drops_the_least_used_past_its_budget():
+    cache, made = SizedCache(10, len), []
+
+    def make(key, n):
+        return cache.get((key,), lambda: made.append(key) or "x" * n)
+
+    make("a", 4), make("b", 4), make("a", 4)
+    make("c", 4)  # 12 > 10: b was used least recently
+    make("a", 4), make("b", 4)
+    assert made == ["a", "b", "c", "b"]
+    make("huge", 50)  # kept until something else is asked for
+    make("huge", 50)
+    assert made.count("huge") == 1
