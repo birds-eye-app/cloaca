@@ -22,7 +22,7 @@ from cloaca.api import recent
 from cloaca.api.upload_lifers_csv import UploadLifersResponse, upload_lifers_csv
 from cloaca.big_days import big_days
 from cloaca.parsing.parsing_helpers import Lifer, LocationToLifers
-from cloaca.species_map import species_map
+from cloaca.species_map import parse_bounds, species_map
 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -32,7 +32,6 @@ from fastapi_utilities import repeat_every
 from fastapi import FastAPI, Request, UploadFile
 
 from cloaca.db.db import get_db_connection_with_env
-
 
 Cloaca_App = FastAPI()
 
@@ -205,6 +204,12 @@ def species_map_locate(
     return species_map.locate(latitude, longitude, reach_km)
 
 
+# The states or counties inside a country or state, for a menu.
+@Cloaca_App.get("/v1/species_map/areas")
+def species_map_areas(region: str) -> Dict[str, Any]:
+    return species_map.areas(region)
+
+
 @Cloaca_App.get("/v1/species_map/species")
 def species_map_species(region: str) -> Dict[str, Any]:
     return species_map.species(region)
@@ -212,16 +217,27 @@ def species_map_species(region: str) -> Dict[str, Any]:
 
 @Cloaca_App.get("/v1/species_map/cells")
 def species_map_cells(
-    region: str, species: str, month: int = 0, period: str = "auto", scale: int = 1
+    region: str,
+    species: str,
+    month: int = 0,
+    period: str = "auto",
+    scale: int = 1,
+    bounds: str | None = None,
 ) -> Dict[str, Any]:
-    return species_map.cells(region, species, month, period, scale)
+    return species_map.cells(
+        region, species, month, period, scale, parse_bounds(bounds)
+    )
 
 
 @Cloaca_App.get("/v1/species_map/hotspots")
 def species_map_hotspots(
-    region: str, species: str, month: int = 0, period: str = "auto"
+    region: str,
+    species: str,
+    month: int = 0,
+    period: str = "auto",
+    bounds: str | None = None,
 ) -> Dict[str, Any]:
-    return species_map.hotspots(region, species, month, period)
+    return species_map.hotspots(region, species, month, period, parse_bounds(bounds))
 
 
 @Cloaca_App.on_event("startup")

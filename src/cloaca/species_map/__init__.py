@@ -53,6 +53,21 @@ region's files and nothing else, so the cost of a request does not grow with the
 regions. The index is written last by whoever places the files, and its change of mtime is what
 drops the caches here.
 
+  species_map/areas.parquet             optional: every state and county inside those regions
+                                        (region, level, area code, name, parent, outings, frame)
+
+COUNTRY, STATE, COUNTY. The `region` of a request is any of the three (see Scope). A region in
+the index is one set of files: a big country is mapped as one region per state, a small one
+whole. So a country may be the sum of its regions, and a county (or a state of a small country)
+is a filter on the squares of one. The numbers are the same shares of outings at every level,
+except that distinct observers do not add up across regions and are left out for a country.
+
+A WHOLE COUNTRY CAN BE TOO MUCH. American Robin is in 300,000 squares of the United States. A
+response holds at most MAX_SQUARES; past that the squares asked for are summed into the next
+bigger size (`scale` in the response says which), with the best 2 km squares of the whole
+selection beside them in `top`. A map zoomed in asks again with `bounds` for the small squares
+of the part it shows.
+
 Fixed, parameterised queries only; codes are regex-checked. The files may be absent (new
 deployment, or a release not built yet): every endpoint answers 503 until they appear, and the
 loader re-checks on cloaca's periodic timer so new files are picked up without a restart.
@@ -62,14 +77,16 @@ import math
 import os
 import re
 import threading
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import duckdb
 from fastapi import HTTPException
 
-# a country ("PR") or a state / province ("US-NY")
-REGION_RE = re.compile(r"^[A-Z]{2}(-[A-Z0-9]{1,3})?$")
+# a country ("PR"), a state / province ("US-NY") or a county ("US-NY-061")
+REGION_RE = re.compile(r"^[A-Z]{2}(-[A-Z0-9]{1,3}){0,2}$")
 # The two small tables are held in memory. `cells` and `obs` grow with every region (one US
 # state is ~30x Puerto Rico), so they are queried in place: both files are sorted by region and
 # then by the columns the queries filter on, and DuckDB skips the row groups that cannot match.
@@ -195,6 +212,97 @@ LOCATE_PAD_DEG = 1.0
 SCALES = (1, 5, 25)
 
 
+# Most squares in one response (about 1 MB zipped), and most pins. All of New York fits; only
+# California, Ontario, Texas and the bigger countries go past it, for their common species.
+MAX_SQUARES = 25_000
+MAX_PINS = 20_000
+TOP_SQUARES = 25
+# A part of the map asked for with `bounds` is widened to whole blocks of this many squares (of
+# the size asked for), so that a map being dragged around keeps asking for the same few parts.
+BOUNDS_BLOCK = 50
+# How many squares / pins the answers kept in memory may hold together: a common species in a
+# large region is tens of thousands, a rare one a handful, so counting answers says little.
+CACHED_SQUARES = 120_000
+CACHED_PINS = 60_000
+# A country is framed by its best surveyed regions, down to this share of its outings: Hawaii
+# and Alaska are 1 % of the United States and would double the width of the map.
+FRAME_SHARE = 0.95
+
+# The lower end of the Wilson interval (see wilson()) of k / n, for ordering inside a query.
+LOW_SQL = (
+    f"((k / n + {Z * Z / 2} / n - {Z} * sqrt((k / n * (1 - k / n) + {Z * Z / 4} / n) / n))"
+    f" / (1 + {Z * Z} / n))"
+)
+
+Bounds = Tuple[float, float, float, float]  # west, south, east, north
+
+
+def smallest_frame(spans: Iterable[Tuple[float, float]]) -> Tuple[float, float]:
+    """The narrowest (west, east) around all the spans of longitude. One that crosses the date
+    line has an east above 180, which is how map libraries take it."""
+    merged: List[List[float]] = []
+    for west, east in sorted(spans):
+        if merged and west <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], east)
+        else:
+            merged.append([west, east])
+    # leave out the widest gap between neighbours, going all the way round
+    gaps = [
+        (merged[(i + 1) % len(merged)][0] - m[1]) % 360 for i, m in enumerate(merged)
+    ]
+    i = gaps.index(max(gaps))
+    west, east = merged[(i + 1) % len(merged)][0], merged[i][1]
+    return (west, east if east >= west else east + 360)
+
+
+@dataclass(frozen=True)
+class Scope:
+    """What a request's `region` stands for: a mapped region, a country that is mapped as
+    several of them, or a state or county inside one."""
+
+    code: str
+    name: str
+    country: str
+    country_name: Optional[str]
+    cell_deg: float
+    cells: int  # surveyed squares in those regions
+    regions: Tuple[str, ...]  # the mapped regions whose files hold it
+    column: Optional[str] = (
+        None  # the column that picks it out of its region, if a part
+    )
+    names: Dict[str, str] = field(default_factory=dict, compare=False)
+
+
+class SizedCache:
+    """Keeps the most recently used answers while their sizes add up to at most `budget`."""
+
+    def __init__(self, budget: int, size: Callable[[Any], int]):
+        self.budget, self.size = budget, size
+        self._kept: "OrderedDict[tuple, Any]" = OrderedDict()
+        self._total = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple, make: Callable[[], Any]) -> Any:
+        with self._lock:
+            if key in self._kept:
+                self._kept.move_to_end(key)
+                return self._kept[key]
+        value = make()
+        with self._lock:
+            if key not in self._kept:
+                self._kept[key] = value
+                self._total += self.size(value)
+            while self._total > self.budget and len(self._kept) > 1:
+                _, old = self._kept.popitem(last=False)
+                self._total -= self.size(old)
+        return value
+
+    def clear(self) -> None:
+        with self._lock:
+            self._kept.clear()
+            self._total = 0
+
+
 def support(n: int, obs_eff: float) -> str:
     if n >= STRONG_N and obs_eff >= STRONG_OBS:
         return "strong"
@@ -223,14 +331,17 @@ class SpeciesMap:
         self._lock = threading.Lock()
         self._mtimes: tuple = ()
         self.meta: Dict[str, Any] = {"ready": False}
-        # a widespread species in a large region is tens of thousands of cells: keep few
-        self._cells = lru_cache(maxsize=48)(self._cells_uncached)
+        # one row costs what a square does, so the empty answers count a little too
+        self._cells = SizedCache(CACHED_SQUARES, lambda r: 100 + len(r["cells"]))
         self._species = lru_cache(maxsize=64)(self._species_uncached)
-        self._hotspots = lru_cache(maxsize=32)(self._hotspots_uncached)
+        self._hotspots = SizedCache(CACHED_PINS, lambda r: 100 + len(r["hotspots"]))
         self._locate = lru_cache(maxsize=4096)(self._locate_uncached)
+        self._extents = lru_cache(maxsize=32)(self._extents_uncached)
         self.has_hotspots = False
         self._split = False  # the one-directory-per-region layout
         self._hot_regions: frozenset = frozenset()
+        self._scopes: Dict[str, Scope] = {}
+        self._has_areas = False  # the squares carry state and county codes
 
     # --- loading ------------------------------------------------------------------------
     def paths(self) -> Dict[str, str]:
@@ -239,16 +350,26 @@ class SpeciesMap:
     def _split_dir(self) -> str:
         return os.path.join(self.dir, "species_map")
 
-    def _t(self, table: str, region: str) -> str:
-        """What to select `table` from for `region`. Callers have checked `region` against
-        the loaded regions, so it is safe to put in a path."""
-        if not self._split:
-            return table
-        path = os.path.join(self._split_dir(), region, f"{table}.parquet")
-        return f"read_parquet('{path}')"
+    def _from(self, table: str, scope: Scope) -> Tuple[str, List[Any]]:
+        """`table WHERE <the rows of this scope>` and its parameters. The regions of a scope
+        come from the loaded index, so they are safe to put in a path."""
+        if self._split:
+            paths = ", ".join(
+                "'" + os.path.join(self._split_dir(), r, f"{table}.parquet") + "'"
+                for r in scope.regions
+            )
+            sql, params = f"read_parquet([{paths}]) WHERE true", []
+        else:
+            sql, params = f"{table} WHERE region = ?", [scope.regions[0]]
+        # what a species did is stored per square or hotspot, which is what knows its county
+        if scope.column and table in ("cells", "hot"):
+            sql, params = f"{sql} AND {scope.column} = ?", [*params, scope.code]
+        return sql, params
 
-    def _has_hot(self, region: str) -> bool:
-        return region in self._hot_regions if self._split else self.has_hotspots
+    def _has_hot(self, scope: Scope) -> bool:
+        if self._split:
+            return all(r in self._hot_regions for r in scope.regions)
+        return self.has_hotspots
 
     def _reload_split(self, index: str) -> bool:
         mtimes = ("split", os.path.getmtime(index))
@@ -268,6 +389,9 @@ class SpeciesMap:
                 for f in HOTSPOT_FILES
             )
         )
+        areas = os.path.join(self._split_dir(), "areas.parquet")
+        if os.path.exists(areas):
+            con.execute(f"CREATE TABLE areas AS SELECT * FROM read_parquet('{areas}')")
         self._install(con, mtimes, regions, bool(hot), split=True, hot_regions=hot)
         return True
 
@@ -306,6 +430,13 @@ class SpeciesMap:
 
     @staticmethod
     def _regions_meta(con: duckdb.DuckDBPyConnection) -> List[Dict[str, Any]]:
+        # an index built before countries were mapped by state does not name the country
+        have = {r[0] for r in con.execute("DESCRIBE regions").fetchall()}
+        country = (
+            "country, country_name"
+            if {"country", "country_name"} <= have
+            else "split_part(region, '-', 1), NULL"
+        )
         return [
             {
                 "code": r[0],
@@ -323,13 +454,92 @@ class SpeciesMap:
                 "species": r[12],
                 # [west, south, east, north], the order map libraries take
                 "bbox": [round(float(r[i]), 4) for i in (15, 13, 16, 14)],
+                "country": r[17],
+                "country_name": r[18],
             }
             for r in con.execute(
                 "SELECT region, name, release, first_year, last_year, cell_deg, min_minutes, "
                 "max_minutes, max_km, checklists, observers, cells, species, south, north, "
-                "west, east FROM regions ORDER BY name"
+                f"west, east, {country} FROM regions ORDER BY name, region"
             ).fetchall()
         ]
+
+    @staticmethod
+    def _countries(regions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """The countries mapped as several regions, each as the sum of them."""
+        by: Dict[str, List[Dict[str, Any]]] = {}
+        for r in regions:
+            by.setdefault(r["country"], []).append(r)
+        out = []
+        for code, parts in by.items():
+            if len(parts) < 2:
+                continue
+            total = sum(r["checklists"] for r in parts)
+            framed: List[Dict[str, Any]] = []
+            for r in sorted(parts, key=lambda r: -r["checklists"]):
+                if sum(f["checklists"] for f in framed) >= FRAME_SHARE * total:
+                    break
+                framed.append(r)
+            west, east = smallest_frame((r["bbox"][0], r["bbox"][2]) for r in framed)
+            out.append(
+                {
+                    **parts[0],
+                    "code": code,
+                    "name": parts[0]["country_name"] or code,
+                    "checklists": total,
+                    "cells": sum(r["cells"] for r in parts),
+                    # the same people and species are in many of the parts
+                    "observers": None,
+                    "species": None,
+                    "bbox": [
+                        west,
+                        min(r["bbox"][1] for r in framed),
+                        round(east, 4),
+                        max(r["bbox"][3] for r in framed),
+                    ],
+                }
+            )
+        return sorted(out, key=lambda c: c["name"])
+
+    @staticmethod
+    def _make_scopes(
+        regions: List[Dict[str, Any]],
+        countries: List[Dict[str, Any]],
+        areas: List[tuple],
+    ) -> Dict[str, Scope]:
+        scopes: Dict[str, Scope] = {}
+        names = {r["code"]: r["name"] for r in regions}
+        names.update({c["code"]: c["name"] for c in countries})
+        names.update(
+            {r["country"]: r["country_name"] for r in regions if r["country_name"]}
+        )
+        by_code = {r["code"]: r for r in regions}
+
+        def add(code: str, name: str, r: Dict[str, Any], parts, column=None):
+            country = r["country"]
+            scopes[code] = Scope(
+                code,
+                name,
+                country,
+                names.get(country),
+                r["cell_deg"],
+                r["cells"],
+                tuple(parts),
+                column,
+                {code: name, **({country: names[country]} if country in names else {})},
+            )
+
+        for region, level, code, name in areas:
+            if region in by_code:
+                add(code, name, by_code[region], [region], f"{level}_code")
+        # a region's own files win over the state of the same code
+        for r in regions:
+            add(r["code"], r["name"], r, [r["code"]])
+        for c in countries:
+            parts = [r["code"] for r in regions if r["country"] == c["code"]]
+            if c["code"] not in by_code:
+                add(c["code"], c["name"], c, parts)
+        return scopes
 
     def _install(
         self,
@@ -340,24 +550,38 @@ class SpeciesMap:
         split: bool = False,
         hot_regions: frozenset = frozenset(),
     ) -> None:
+        tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+        areas = (
+            con.execute(
+                "SELECT region, level, area, name FROM areas WHERE level IN ('state', 'county')"
+            ).fetchall()
+            if "areas" in tables
+            else []
+        )
+        countries = self._countries(regions)
+        scopes = self._make_scopes(regions, countries, areas)
         with self._lock:
             old, self._con, self._mtimes = self._con, con, mtimes
+            self._scopes, self._has_areas = scopes, bool(areas)
             self.has_hotspots = has_hotspots
             self._split, self._hot_regions = split, hot_regions
             self.meta = {
                 "ready": True,
                 "hotspots": has_hotspots,
                 "regions": regions,
+                # countries that are mapped as several regions; the others are in `regions`
+                "countries": countries,
                 "support": {
                     "strong": {"checklists": STRONG_N, "observers": STRONG_OBS},
                     "some": {"checklists": SOME_N, "observers": SOME_OBS},
                 },
                 "source": "eBird Basic Dataset, Cornell Lab of Ornithology",
             }
-            self._cells.cache_clear()
+            self._cells.clear()
             self._species.cache_clear()
-            self._hotspots.cache_clear()
+            self._hotspots.clear()
             self._locate.cache_clear()
+            self._extents.cache_clear()
         if old is not None:
             old.close()
 
@@ -370,41 +594,57 @@ class SpeciesMap:
         return tuple(os.path.getmtime(p) for p in paths)
 
     def hotspots(
-        self, region: str, species: str, month: int = 0, period: str = "auto"
+        self,
+        region: str,
+        species: str,
+        month: int = 0,
+        period: str = "auto",
+        bounds: Optional[Bounds] = None,
     ) -> Dict[str, Any]:
-        self._region(region)
-        if not SPECIES_RE.match(species or ""):
-            raise HTTPException(400, "bad species code")
-        if not 0 <= month <= 12:
-            raise HTTPException(400, "month must be 0 (all year) or 1-12")
-        if period not in ("auto", *PERIODS):
-            raise HTTPException(400, "period must be auto, day or night")
-        return self._hotspots(region, species, month, period)
+        scope = self._scope(region)
+        self._check(species, month, period)
+        snapped = self._snap(bounds, scope.cell_deg)
+        return self._hotspots.get(
+            (region, species, month, period, snapped),
+            lambda: self._hotspots_uncached(scope, species, month, period, snapped),
+        )
 
     def _hotspots_uncached(
-        self, region: str, species: str, month: int, period: str
+        self,
+        scope: Scope,
+        species: str,
+        month: int,
+        period: str,
+        bounds: Optional[Bounds],
     ) -> Dict[str, Any]:
         """The hotspots where the species was found, each with its own share of outings.
 
         The same numbers and the same support rule as a square, over the standard outings filed
         AT the hotspot. Hotspots where it was never found are left out: the squares already say
-        where it is absent, and a country has thousands of them.
+        where it is absent, and a country has thousands of them. Past MAX_PINS the most reliable
+        ones are kept.
         """
-        sp = self._query(
-            f"SELECT period FROM {self._t('species', region)} WHERE region = ? AND species_code = ?",
-            [region, species],
-        )
-        if not sp:
-            raise HTTPException(404, f"{species} is not mapped in {region}")
-        used = sp[0][0] if period == "auto" else period
+        sp = self._one_species(scope, species)
+        used = sp["period"] if period == "auto" else period
         out: List[Dict[str, Any]] = []
-        if self._has_hot(region):
+        if self._has_hot(scope):
+            part = self._within(scope, bounds)
+            hot, hot_params = self._from("hot", part)
+            obs, obs_params = self._from("hot_obs", part)
+            inside, inside_params = "", []
+            if bounds:
+                west, south, east, north = bounds
+                across = "OR" if west > east else "AND"
+                inside = f"AND lat BETWEEN ? AND ? AND (lon >= ? {across} lon <= ?)"
+                inside_params = [south, north, west, east]
             rows = self._query(
                 "SELECT h.locality_id, h.name, h.lat, h.lon, h.n, o.k, h.observers, h.obs_eff, "
-                f"o.obs_det FROM (SELECT locality_id, k, obs_det FROM {self._t('hot_obs', region)} WHERE region = ? "
-                f"AND species_code = ? AND period = ? AND month = ?) o JOIN {self._t('hot', region)} h "
-                "USING (locality_id) WHERE h.region = ? AND h.period = ? AND h.month = ?",
-                [region, species, used, month, region, used, month],
+                f"o.obs_det FROM (SELECT * FROM {hot} AND period = ? AND month = ? {inside}) h "
+                f"JOIN (SELECT region, locality_id, k, obs_det FROM {obs} "
+                "AND species_code = ? AND period = ? AND month = ?) o "
+                f"USING (region, locality_id) ORDER BY {LOW_SQL} DESC LIMIT {MAX_PINS}",
+                [*hot_params, used, month, *inside_params]
+                + [*obs_params, species, used, month],
             )
             for hid, name, lat, lon, n, k, observers, obs_eff, obs_det in rows:
                 low, high = wilson(k, n)
@@ -439,11 +679,12 @@ class SpeciesMap:
                     rank += 1
                     h["rank"] = rank
         return {
-            "region": region,
+            "region": scope.code,
             "species": species,
             "period": used,
             "month": month,
-            "available": self._has_hot(region),
+            "bounds": bounds,
+            "available": self._has_hot(scope),
             "hotspots": out,
         }
 
@@ -458,14 +699,72 @@ class SpeciesMap:
             # a region in the index whose files are not (or not yet) all in place
             raise HTTPException(503, "species map tables are being updated")
 
-    def _region(self, code: str) -> Dict[str, Any]:
+    def _scope(self, code: str) -> Scope:
         if not REGION_RE.match(code or ""):
             raise HTTPException(400, "bad region code")
         self._query("SELECT 1")  # 503 before 404 when nothing is loaded
-        for r in self.meta.get("regions", []):
-            if r["code"] == code:
-                return r
-        raise HTTPException(404, f"no species map for region {code}")
+        scope = self._scopes.get(code)
+        if scope is None:
+            raise HTTPException(404, f"no species map for region {code}")
+        return scope
+
+    @staticmethod
+    def _check(species: str, month: int, period: str) -> None:
+        if not SPECIES_RE.match(species or ""):
+            raise HTTPException(400, "bad species code")
+        if not 0 <= month <= 12:
+            raise HTTPException(400, "month must be 0 (all year) or 1-12")
+        if period not in ("auto", *PERIODS):
+            raise HTTPException(400, "period must be auto, day or night")
+
+    @staticmethod
+    def _snap(
+        bounds: Optional[Bounds], cell_deg: float, scale: int = 1
+    ) -> Optional[Bounds]:
+        """`bounds` widened to whole blocks (BOUNDS_BLOCK). West above east means that it
+        crosses the date line."""
+        if bounds is None:
+            return None
+        west, south, east, north = bounds
+        if not (
+            -180 <= west <= 180 and -180 <= east <= 180 and -90 <= south <= north <= 90
+        ):
+            raise HTTPException(400, "bad bounds")
+        step = cell_deg * scale * BOUNDS_BLOCK
+        down = lambda v: round(math.floor(round(v / step, 6)) * step, 6)  # noqa: E731
+        up = lambda v: round(math.ceil(round(v / step, 6)) * step, 6)  # noqa: E731
+        return (
+            max(-180.0, down(west)),
+            max(-90.0, down(south)),
+            min(180.0, up(east)),
+            min(90.0, up(north)),
+        )
+
+    def _extents_uncached(self, scope: Scope) -> List[tuple]:
+        """The part of the world each region of a country has squares in. The frames in the
+        index leave out the outermost 1 %."""
+        cells, params = self._from("cells", scope)
+        d = scope.cell_deg
+        return self._query(
+            f"SELECT region, min(cx) * {d}, min(cy) * {d}, (max(cx) + 1) * {d}, "
+            f"(max(cy) + 1) * {d} FROM {cells} GROUP BY 1",
+            params,
+        )
+
+    def _within(self, scope: Scope, bounds: Optional[Bounds]) -> Scope:
+        """A country narrowed to its regions that reach into `bounds`: no need to open the
+        files of fifty states for the streets of one city."""
+        if bounds is None or len(scope.regions) < 2:
+            return scope
+        west, south, east, north = bounds
+        near = []
+        for region, w, s, e, n in self._extents(scope):
+            across = west > east
+            beside = (e < west and w > east) if across else (e < west or w > east)
+            if not beside and s <= north and n >= south:
+                near.append(region)
+        # nothing there: any one region gives the empty answer
+        return replace(scope, regions=tuple(sorted(near)) or scope.regions[:1])
 
     # --- endpoints ----------------------------------------------------------------------
     def locate(self, lat: float, lon: float, reach_km: float = 0) -> Dict[str, Any]:
@@ -474,6 +773,8 @@ class SpeciesMap:
         There are no borders here, only surveyed squares, so "in" means: the region owning the
         nearest surveyed square within reach of the point. `region` is None where nothing is
         mapped (the sea, or a region not built yet). `area` is that square's county.
+        `country`, `state` and `county` are the codes to ask for each level by; the last two
+        are None where the tables do not say.
 
         `reach_km` is how far the caller will look (a zoomed-out map passes more); the default
         is LOCATE_REACH squares.
@@ -500,9 +801,11 @@ class SpeciesMap:
             cy, cx = math.floor(lat / r["cell_deg"]), math.floor(lon / r["cell_deg"])
             wanted = reach_km / (KM_PER_DEG * r["cell_deg"])
             reach = next((n for n in LOCATE_REACHES if n >= wanted), LOCATE_REACHES[-1])
+            cells, params = self._from("cells", self._scopes[r["code"]])
+            codes = "state_code, county_code" if self._has_areas else "NULL, NULL"
             rows = self._query(
-                "SELECT (cy - ?) * (cy - ?) + (cx - ?) * (cx - ?) AS d, n, county "
-                f"FROM {self._t('cells', r['code'])} WHERE region = ? AND period = 'day' "
+                f"SELECT (cy - ?) * (cy - ?) + (cx - ?) * (cx - ?) AS d, n, county, {codes} "
+                f"FROM {cells} AND period = 'day' "
                 "AND month = 0 AND cy BETWEEN ? AND ? AND cx BETWEEN ? AND ? "
                 "ORDER BY d, n DESC LIMIT 1",
                 [
@@ -510,7 +813,7 @@ class SpeciesMap:
                     cy,
                     cx,
                     cx,
-                    r["code"],
+                    *params,
                     cy - reach,
                     cy + reach,
                     cx - reach,
@@ -518,27 +821,65 @@ class SpeciesMap:
                 ],
             )
             if rows:
-                d, n, county = rows[0]
+                d, n, county, state_code, county_code = rows[0]
                 # nearest square wins; between regions equally near, the better surveyed one
-                candidate = (d, -n, r["code"], r["name"], county)
-                if best is None or candidate < best:
+                candidate = (d, -n, r["code"], county, state_code, county_code)
+                if best is None or candidate[:3] < best[:3]:
                     best = candidate
         if best is None:
             return {"region": None, "name": None, "area": None}
-        return {"region": best[2], "name": best[3], "area": best[4]}
+        scope = self._scopes[best[2]]
+        state = self._scopes.get(best[4] or "")
+        return {
+            "region": scope.code,
+            "name": scope.name,
+            "area": best[3],
+            "country": scope.country,
+            "country_name": scope.country_name,
+            "state": state.code if state else None,
+            "state_name": state.name if state else None,
+            "county": best[5] if best[5] in self._scopes else None,
+        }
+
+    def areas(self, region: str) -> Dict[str, Any]:
+        """The states or counties directly inside a country, region or state, by name."""
+        scope = self._scope(region)
+        out = []
+        if len(scope.regions) > 1:
+            out = [
+                {k: r[k] for k in ("code", "name", "checklists", "observers", "bbox")}
+                for r in self.meta["regions"]
+                if r["code"] in scope.regions
+            ]
+        elif self._has_areas:
+            for code, name, n, observers, west, south, east, north in self._query(
+                "SELECT area, name, checklists, observers, west, south, east, north "
+                "FROM areas WHERE parent = ? AND area <> region ORDER BY name, area",
+                [region],
+            ):
+                out.append(
+                    {
+                        "code": code,
+                        "name": name,
+                        "checklists": n,
+                        "observers": observers,
+                        "bbox": [
+                            round(float(v), 4) for v in (west, south, east, north)
+                        ],
+                    }
+                )
+        return {"region": region, "areas": out}
 
     def species(self, region: str) -> Dict[str, Any]:
-        self._region(region)
-        return self._species(region)
+        return self._species(self._scope(region))
 
-    def _species_uncached(self, region: str) -> Dict[str, Any]:
-        rows = self._query(
-            "SELECT species_code, common_name, scientific_name, family, period, "
-            "k_day, n_day, cells_day, k_night, n_night, cells_night, "
-            "range_cells, region_share, country_share, exotic_share "
-            f"FROM {self._t('species', region)} WHERE region = ? ORDER BY taxon_order",
-            [region],
-        )
+    def _one_species(self, scope: Scope, species: str) -> Dict[str, Any]:
+        for s in self._species(scope)["species"]:
+            if s["code"] == species:
+                return s
+        raise HTTPException(404, f"{species} is not mapped in {scope.code}")
+
+    def _species_uncached(self, scope: Scope) -> Dict[str, Any]:
         out = []
         for (
             code,
@@ -556,9 +897,12 @@ class SpeciesMap:
             rs,
             cs,
             xs,
-        ) in rows:
+        ) in self._species_rows(scope):
             k, n, cells = (kn, nn, cn) if period == "night" else (kd, nd, cd)
             k, n = float(k or 0), float(n or 0)
+            endemic = endemism(scope.code, rc, rs, cs, xs)
+            if endemic and endemic["place"]:
+                endemic["place_name"] = scope.names.get(endemic["place"])
             out.append(
                 {
                     "code": code,
@@ -573,10 +917,86 @@ class SpeciesMap:
                     "periods": [
                         p for p, kk in (("day", kd), ("night", kn)) if kk and kk > 0
                     ],
-                    "endemic": endemism(region, rc, rs, cs, xs),
+                    "endemic": endemic,
                 }
             )
-        return {"region": region, "species": out}
+        return {"region": scope.code, "species": out}
+
+    def _species_rows(self, scope: Scope) -> List[tuple]:
+        """One row per species. A mapped region has them ready; a country adds up its regions,
+        and a state or county inside a region is counted from its squares."""
+        table, params = self._from("species", scope)
+        columns = (
+            "species_code, common_name, scientific_name, family, period, "
+            "k_day, n_day, cells_day, k_night, n_night, cells_night, "
+            "range_cells, region_share, country_share, exotic_share "
+        )
+        if scope.column is None and len(scope.regions) == 1:
+            return self._query(
+                f"SELECT {columns} FROM {table} ORDER BY taxon_order", params
+            )
+        if scope.column is None:
+            # Outings with no sight of a species count too, so n is every region's, not only
+            # that of the regions that have it. All rows of a region carry the same n.
+            counts = (
+                "SELECT species_code, sum(k_day) AS k_day, sum(cells_day) AS cells_day, "
+                "sum(k_night) AS k_night, sum(cells_night) AS cells_night, "
+                "max(country_share) AS region_share FROM species GROUP BY 1"
+            )
+            effort = (
+                "SELECT sum(n_day) AS n_day, sum(n_night) AS n_night FROM (SELECT region, "
+                "max(n_day) AS n_day, max(n_night) AS n_night FROM species GROUP BY 1)"
+            )
+            extra: List[Any] = []
+            squares = ""
+        else:
+            cells, cell_params = self._from("cells", scope)
+            obs, obs_params = self._from("obs", scope)
+            squares = (
+                f", squares AS (SELECT period, cy, cx, n FROM {cells} AND month = 0)"
+            )
+            shares = "SELECT NULL::VARCHAR AS species_code, NULL::DOUBLE AS share WHERE false"
+            share_params: List[Any] = []
+            path = os.path.join(
+                self._split_dir(), scope.regions[0], "area_share.parquet"
+            )
+            if os.path.exists(path):
+                shares = f"SELECT species_code, share FROM read_parquet('{path}') WHERE area = ?"
+                share_params = [scope.code]
+            counts = (
+                f"SELECT o.*, coalesce(s.share, 0) AS region_share FROM ("
+                "SELECT species_code, "
+                "coalesce(sum(k) FILTER (WHERE period = 'day'), 0) AS k_day, "
+                "count(*) FILTER (WHERE period = 'day') AS cells_day, "
+                "coalesce(sum(k) FILTER (WHERE period = 'night'), 0) AS k_night, "
+                "count(*) FILTER (WHERE period = 'night') AS cells_night "
+                f"FROM (SELECT * FROM {obs} AND month = 0) JOIN squares "
+                f"USING (period, cy, cx) GROUP BY 1) o LEFT JOIN ({shares}) s "
+                "USING (species_code)"
+            )
+            effort = (
+                "SELECT coalesce(sum(n) FILTER (WHERE period = 'day'), 0) AS n_day, "
+                "coalesce(sum(n) FILTER (WHERE period = 'night'), 0) AS n_night FROM squares"
+            )
+            extra = [*obs_params, *share_params]
+            params = [*params, *cell_params]
+        return self._query(
+            f"WITH species AS MATERIALIZED (SELECT * FROM {table}){squares}, "
+            "about AS (SELECT species_code, min(common_name) AS common_name, "
+            "min(scientific_name) AS scientific_name, min(family) AS family, "
+            "min(taxon_order) AS taxon_order, max(range_cells) AS range_cells, "
+            "max(country_share) AS country_share, max(exotic_share) AS exotic_share "
+            "FROM species GROUP BY 1) "
+            # the same rule for a night bird as for a region: night is clearly where it is found
+            "SELECT species_code, common_name, scientific_name, family, "
+            "CASE WHEN k_night >= 10 AND n_night > 0 AND "
+            "k_night / n_night > 5 * k_day / greatest(n_day, 1) THEN 'night' ELSE 'day' END, "
+            "k_day, n_day, cells_day, k_night, n_night, cells_night, "
+            "range_cells, region_share, country_share, exotic_share "
+            f"FROM ({counts}) JOIN about USING (species_code), ({effort}) "
+            "ORDER BY taxon_order",
+            [*params, *extra],
+        )
 
     def cells(
         self,
@@ -585,57 +1005,109 @@ class SpeciesMap:
         month: int = 0,
         period: str = "auto",
         scale: int = 1,
+        bounds: Optional[Bounds] = None,
     ) -> Dict[str, Any]:
-        reg = self._region(region)
-        if not SPECIES_RE.match(species or ""):
-            raise HTTPException(400, "bad species code")
-        if not 0 <= month <= 12:
-            raise HTTPException(400, "month must be 0 (all year) or 1-12")
-        if period not in ("auto", *PERIODS):
-            raise HTTPException(400, "period must be auto, day or night")
+        scope = self._scope(region)
+        self._check(species, month, period)
         if scale not in SCALES:
             raise HTTPException(400, f"scale must be one of {list(SCALES)}")
-        return self._cells(region, species, month, period, reg["cell_deg"], scale)
+        snapped = self._snap(bounds, scope.cell_deg, scale)
+        return self._cells.get(
+            (region, species, month, period, scale, snapped),
+            lambda: self._cells_uncached(scope, species, month, period, scale, snapped),
+        )
 
-    def _cells_uncached(
+    def _selection(
         self,
-        region: str,
+        scope: Scope,
         species: str,
         month: int,
         period: str,
-        base_deg: float,
-        scale: int = 1,
-    ) -> Dict[str, Any]:
-        cell_deg = round(base_deg * scale, 6)
-        sp = self._query(
-            "SELECT species_code, common_name, scientific_name, family, period, "
-            "range_cells, region_share, country_share, exotic_share "
-            f"FROM {self._t('species', region)} WHERE region = ? AND species_code = ?",
-            [region, species],
+        bounds: Optional[Bounds],
+        only: Optional[List[Tuple[int, int]]] = None,
+    ) -> Tuple[str, List[Any]]:
+        """The base squares of a selection joined with what the species did in each. A square
+        astride a border between two regions has a row in each of them. `only`: just these.
+        """
+        cells, cell_params = self._from("cells", scope)
+        obs, obs_params = self._from("obs", scope)
+        inside, inside_params = "", []
+        if bounds:
+            d = scope.cell_deg
+            west, south, east, north = (round(v / d) for v in bounds)
+            across = "OR" if west > east else "AND"
+            inside = f"AND cy >= ? AND cy < ? AND (cx >= ? {across} cx < ?)"
+            inside_params = [south, north, west, east]
+        if only is not None:
+            pairs = ", ".join(f"({int(cy)}, {int(cx)})" for cy, cx in only)
+            inside += f" AND (cy, cx) IN ({pairs})"
+        return (
+            f"(SELECT * FROM {cells} AND period = ? AND month = ? {inside}) c "
+            f"LEFT JOIN (SELECT region, cy, cx, k, obs_det FROM {obs} AND species_code = ? "
+            f"AND period = ? AND month = ? {inside}) o USING (region, cy, cx)",
+            [*cell_params, period, month, *inside_params]
+            + [*obs_params, species, period, month, *inside_params],
         )
-        if not sp:
-            raise HTTPException(404, f"{species} is not mapped in {region}")
-        code, name, sci, family, default_period, rc, rs, cs, xs = sp[0]
-        used = default_period if period == "auto" else period
 
-        rows = self._query(
-            # With scale > 1 the squares are summed into blocks of scale x scale. Checklists and
-            # detections add up exactly, and every square's checklists are in the sum whether or
-            # not it would be shown on its own. Distinct observers do not add: the block gets
-            # its best-covered square's figures, a floor. Its name is its busiest hotspot's.
-            "SELECT CAST(floor(c.cy / ?) AS INTEGER) AS gy, CAST(floor(c.cx / ?) AS INTEGER) AS gx, "
-            "sum(c.n), sum(coalesce(o.k, 0)), max(c.observers), max(c.obs_eff), "
-            "max(coalesce(o.obs_det, 0)), arg_max(c.hotspot, c.n), arg_max(c.hotspot_id, c.n), "
-            "sum(c.hotspots), arg_max(c.county, c.n), count(*), "
-            "count(*) FILTER (WHERE coalesce(o.k, 0) > 0) "
-            f"FROM {self._t('cells', region)} c LEFT JOIN (SELECT cy, cx, k, obs_det FROM {self._t('obs', region)} WHERE region = ? "
-            "AND species_code = ? AND period = ? AND month = ?) o USING (cy, cx) "
-            "WHERE c.region = ? AND c.period = ? AND c.month = ? GROUP BY 1, 2",
-            [scale, scale, region, species, used, month, region, used, month],
+    def _count(self, scale: int, selection: Tuple[str, List[Any]]) -> int:
+        """How many squares of this size a response would hold."""
+        sql, params = selection
+        return self._query(
+            "SELECT count(*) FROM (SELECT sum(n) AS n, max(k) AS k, max(obs_eff) AS obs_eff "
+            f"FROM {sql} GROUP BY floor(cy / {scale}), floor(cx / {scale})) "
+            f"WHERE k > 0 OR (n >= {STRONG_N} AND obs_eff >= {STRONG_OBS})",
+            params,
+        )[0][0]
+
+    def _top(
+        self, scope: Scope, species: str, month: int, period: str
+    ) -> Dict[str, Any]:
+        """The best base squares of a selection too big to send whole."""
+        sql, params = self._selection(scope, species, month, period, None)
+        # on numbers alone: the names of half a million squares do not fit in memory
+        best = self._query(
+            "SELECT cy, cx, count(*) OVER () FROM (SELECT cy, cx, sum(n) AS n, sum(k) AS k, "
+            f"max(obs_eff) AS obs_eff FROM {sql} GROUP BY 1, 2) WHERE k > 0 "
+            f"AND n >= {SOME_N} AND obs_eff >= {SOME_OBS} "
+            f"ORDER BY {LOW_SQL} DESC, n DESC, cy, cx LIMIT {TOP_SQUARES}",
+            params,
         )
-        cells = []
-        total_n = total_k = 0
-        for (
+        squares = []
+        if best:
+            sql, params = self._selection(
+                scope, species, month, period, None, [(r[0], r[1]) for r in best]
+            )
+            rows = self._query(
+                f"SELECT {self._summed(1)} FROM {sql} GROUP BY 1, 2", params
+            )
+            squares = [self._square(row, scope.cell_deg) for row in rows]
+            self._rank(squares)
+        return {
+            "cell_deg": scope.cell_deg,
+            "ranked": int(best[0][2]) if best else 0,
+            "cells": squares,
+        }
+
+    @staticmethod
+    def _summed(scale: int) -> str:
+        """The columns of one returned square, in the order _square() takes them."""
+        # With scale > 1 the squares are summed into blocks of scale x scale. Checklists and
+        # detections add up exactly, and every square's checklists are in the sum whether or
+        # not it would be shown on its own. Distinct observers do not add: the block gets
+        # its best-covered square's figures, a floor. Its name is its busiest hotspot's.
+        return (
+            f"CAST(floor(cy / {scale}) AS INTEGER) AS gy, "
+            f"CAST(floor(cx / {scale}) AS INTEGER) AS gx, "
+            "sum(n) AS n, sum(coalesce(k, 0)) AS k, max(observers) AS observers, "
+            "max(obs_eff) AS obs_eff, max(coalesce(obs_det, 0)) AS obs_det, "
+            "arg_max(hotspot, n), arg_max(hotspot_id, n), sum(hotspots), arg_max(county, n), "
+            "count(DISTINCT cy::BIGINT * 1000000 + cx), "
+            "count(DISTINCT cy::BIGINT * 1000000 + cx) FILTER (WHERE k > 0)"
+        )
+
+    @staticmethod
+    def _square(row: tuple, cell_deg: float) -> Dict[str, Any]:
+        (
             cy,
             cx,
             n,
@@ -649,36 +1121,33 @@ class SpeciesMap:
             county,
             squares,
             squares_found,
-        ) in rows:
-            total_n += n
-            total_k += k
-            tier = support(n, obs_eff)
-            if k == 0 and tier != "strong":
-                continue  # never found, but not looked at enough to call that an absence
-            low, high = wilson(k, n)
-            cells.append(
-                {
-                    # south-west corner; the cell spans cell_deg in both directions
-                    "lat": round(cy * cell_deg, 6),
-                    "lon": round(cx * cell_deg, 6),
-                    "checklists": int(n),
-                    "found": int(k),
-                    "frequency": round(k / n, 4),
-                    "low": round(low, 4),
-                    "high": round(high, 4),
-                    "observers": int(observers),
-                    "observers_effective": round(float(obs_eff), 1),
-                    "observers_found": int(obs_det),
-                    "support": tier,
-                    "name": place_name(hotspot),
-                    "hotspot_id": hid,
-                    "hotspots": int(hotspots or 0),
-                    "area": county,
-                    # how many base squares are in this one, and in how many the bird was found
-                    "squares": int(squares),
-                    "squares_found": int(squares_found),
-                }
-            )
+        ) = row
+        low, high = wilson(k, n)
+        return {
+            # south-west corner; the cell spans cell_deg in both directions
+            "lat": round(cy * cell_deg, 6),
+            "lon": round(cx * cell_deg, 6),
+            "checklists": int(n),
+            "found": int(k),
+            "frequency": round(k / n, 4),
+            "low": round(low, 4),
+            "high": round(high, 4),
+            "observers": int(observers),
+            "observers_effective": round(float(obs_eff), 1),
+            "observers_found": int(obs_det),
+            "support": support(n, obs_eff),
+            "name": place_name(hotspot),
+            "hotspot_id": hid,
+            "hotspots": int(hotspots or 0),
+            "area": county,
+            # how many base squares are in this one, and in how many the bird was found
+            "squares": int(squares),
+            "squares_found": int(squares_found),
+        }
+
+    @staticmethod
+    def _rank(cells: List[Dict[str, Any]]) -> int:
+        """Sort squares best first and number the ones worth ranking; returns how many."""
         cells.sort(
             key=lambda c: (
                 c["found"] == 0,
@@ -695,56 +1164,118 @@ class SpeciesMap:
             if c["found"] and c["support"] != "thin":
                 rank += 1
                 c["rank"] = rank
+        return rank
 
-        # Region-wide frequency in each month's window: when is it here at all?
-        season = {
-            m: (n, k)
-            for m, n, k in self._query(
-                "SELECT c.month, c.n, coalesce(o.k, 0) FROM "
-                f"(SELECT month, sum(n) AS n FROM {self._t('cells', region)} WHERE region = ? AND period = ? "
-                f"AND month > 0 GROUP BY 1) c LEFT JOIN (SELECT month, sum(k) AS k FROM {self._t('obs', region)} "
-                "WHERE region = ? AND species_code = ? AND period = ? AND month > 0 "
-                "GROUP BY 1) o USING (month)",
-                [region, used, region, species, used],
-            )
-        }
+    def _cells_uncached(
+        self,
+        scope: Scope,
+        species: str,
+        month: int,
+        period: str,
+        asked: int = 1,
+        bounds: Optional[Bounds] = None,
+    ) -> Dict[str, Any]:
+        sp = self._one_species(scope, species)
+        used = sp["period"] if period == "auto" else period
+
+        selection = self._selection(
+            self._within(scope, bounds), species, month, used, bounds
+        )
+        scale = asked
+        if scope.cells > MAX_SQUARES:  # else it fits whatever the species
+            while scale < SCALES[-1] and self._count(scale, selection) > MAX_SQUARES:
+                scale = SCALES[SCALES.index(scale) + 1]
+        sql, params = selection
+        rows = self._query(
+            f"SELECT {self._summed(scale)} FROM {sql} GROUP BY 1, 2", params
+        )
+        cell_deg = round(scope.cell_deg * scale, 6)
+        cells = []
+        total_n = total_k = 0
+        for row in rows:
+            total_n += int(row[2])
+            total_k += int(row[3])
+            if not row[3] and support(row[2], row[5]) != "strong":
+                continue  # never found, but not looked at enough to call that an absence
+            cells.append(self._square(row, cell_deg))
+        rank = self._rank(cells)
+        top = None
+        if scale > 1 and asked == 1 and bounds is None:
+            top = self._top(scope, species, month, used)
+
         return {
-            "region": region,
+            "region": scope.code,
             "species": {
-                "code": code,
-                "name": name,
-                "scientific_name": sci,
-                "family": family,
-                "period": default_period,
-                "endemic": endemism(region, rc, rs, cs, xs),
+                "code": sp["code"],
+                "name": sp["name"],
+                "scientific_name": sp["scientific_name"],
+                "family": sp["family"],
+                "period": sp["period"],
+                "endemic": sp["endemic"],
             },
             "period": used,
             "month": month,
             "months": window(month),
             "cell_deg": cell_deg,
             "scale": scale,
+            # the part of the region that this covers, if not all of it
+            "bounds": bounds,
             "totals": {
-                "checklists": int(total_n),
-                "found": int(total_k),
+                "checklists": total_n,
+                "found": total_k,
                 "frequency": round(total_k / total_n, 4) if total_n else 0.0,
                 "cells_found": sum(1 for c in cells if c["found"]),
                 "cells_ranked": rank,
             },
-            "season": [
-                {
-                    "month": m,
-                    "label": MONTHS[m - 1],
-                    "checklists": int(season.get(m, (0, 0))[0]),
-                    "frequency": (
-                        round(season[m][1] / season[m][0], 4)
-                        if season.get(m, (0, 0))[0]
-                        else None
-                    ),
-                }
-                for m in range(1, 13)
-            ],
+            # one part of the map is not a place with a season of its own
+            "season": [] if bounds else self._season(scope, species, used),
+            "top": top,
             "cells": cells,
         }
+
+    def _season(self, scope: Scope, species: str, period: str) -> List[Dict[str, Any]]:
+        """Region-wide frequency in each month's window: when is it here at all?"""
+        cells, cell_params = self._from("cells", scope)
+        obs, obs_params = self._from("obs", scope)
+        found = f"SELECT * FROM {obs} AND species_code = ? AND period = ? AND month > 0"
+        if scope.column:
+            found = (
+                f"SELECT o.* FROM ({found}) o SEMI JOIN squares USING (month, cy, cx)"
+            )
+        season = {
+            m: (int(n), int(k))
+            for m, n, k in self._query(
+                f"WITH squares AS (SELECT month, cy, cx, n FROM {cells} AND period = ? "
+                "AND month > 0) SELECT c.month, c.n, coalesce(o.k, 0) FROM "
+                "(SELECT month, sum(n) AS n FROM squares GROUP BY 1) c LEFT JOIN "
+                f"(SELECT month, sum(k) AS k FROM ({found}) GROUP BY 1) o USING (month)",
+                [*cell_params, period, *obs_params, species, period],
+            )
+        }
+        return [
+            {
+                "month": m,
+                "label": MONTHS[m - 1],
+                "checklists": season.get(m, (0, 0))[0],
+                "frequency": (
+                    round(season[m][1] / season[m][0], 4)
+                    if season.get(m, (0, 0))[0]
+                    else None
+                ),
+            }
+            for m in range(1, 13)
+        ]
+
+
+def parse_bounds(text: Optional[str]) -> Optional[Bounds]:
+    """ "west,south,east,north" in degrees."""
+    if not text:
+        return None
+    try:
+        west, south, east, north = (float(v) for v in text.split(","))
+    except ValueError:
+        raise HTTPException(400, "bounds must be west,south,east,north")
+    return (west, south, east, north)
 
 
 species_map = SpeciesMap()
