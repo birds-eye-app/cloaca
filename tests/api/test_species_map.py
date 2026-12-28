@@ -966,3 +966,61 @@ def test_older_tables_have_no_marks(world):
     assert "experience" not in get(world, "species", region="MX-OAX")["species"][0]
     for pin in get(world, "hotspots", region="MX-OAX", species="dwajay1")["hotspots"]:
         assert not {"old", "one_birder", "by_experience"} & set(pin)
+
+
+def test_likely_and_hotspot_list_birds_place_by_place(tmp_path, monkeypatch):
+    make_world(tmp_path)
+    add_who(tmp_path)
+    from cloaca import main
+
+    monkeypatch.setattr(main, "species_map", SpeciesMap(str(tmp_path)))
+    client = TestClient(main.Cloaca_App)
+
+    # both states and Belize reach into this box; only Oaxaca and Chiapas have jays
+    body = get(client, "likely", bounds="-97.5,15.5,-87,18.5")
+    assert [s["name"] for s in body["species"]] == ["Dwarf Jay"]
+    assert body["species"][0]["experience"]["ratio"] == 3.0
+    spots = {h["name"]: h for h in body["hotspots"]}
+    # one report is not enough (Chiapas's half of Spot 870), and old ones are no reason to go
+    assert set(spots) == {"Spot 850", "Spot 870"}
+    assert spots["Spot 850"]["birds"] == [[0, 50]]
+    assert spots["Spot 850"]["day"] == 100 and spots["Spot 850"]["night"] is None
+    assert spots["Spot 850"]["state"] == "MX-OAX"
+    assert spots["Spot 850"]["county_name"] == "Ixtlán"
+    assert not body["capped"]
+
+    # the busiest ones when there are too many
+    monkeypatch.setattr(species_map_module, "MAX_LIKELY_HOTSPOTS", 1)
+    body = get(client, "likely", bounds="-97.5,15.5,-90,18.5")
+    assert [h["name"] for h in body["hotspots"]] == ["Spot 850"]
+
+    # eBird's ids are digits only
+    path = tmp_path / "species_map" / "MX-OAX"
+    con = duckdb.connect()
+    for table in ("hot", "hot_obs"):
+        file = f"{path}/{table}.parquet"
+        con.execute(
+            "CREATE OR REPLACE TABLE t AS SELECT * REPLACE "
+            f"(replace(locality_id, 'MX-OAX', '') AS locality_id) FROM read_parquet('{file}')"
+        )
+        con.execute(f"COPY t TO '{file}' (FORMAT parquet)")
+    body = get(client, "hotspot", id="L851", latitude=17.03, longitude=-96.59)
+    assert body["name"] == "Spot 851" and body["release"] == "relJul-2026"
+    [jay] = body["birds"]
+    assert (jay["found"], jay["checklists"], jay["frequency"]) == (30, 40, 0.75)
+    assert jay["old"]["last"] == "2021" and jay["endemic"]["level"] == "endemic"
+
+
+def test_likely_and_hotspot_refuse_bad_input(world):
+    for path, params in (
+        ("likely", {}),
+        ("likely", {"bounds": ""}),
+        ("likely", {"bounds": "1,2,3"}),
+        ("likely", {"bounds": "-97,15,-90,18", "month": 13}),
+        ("hotspot", {"id": "x'", "latitude": 17, "longitude": -96}),
+        ("hotspot", {"id": "L1", "latitude": 95, "longitude": -96}),
+    ):
+        status = world.get(f"/v1/species_map/{path}", params=params).status_code
+        assert status in (400, 422), (path, params)
+    missing = {"id": "L999", "latitude": 17.01, "longitude": -96.59}
+    assert world.get("/v1/species_map/hotspot", params=missing).status_code == 404

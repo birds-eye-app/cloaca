@@ -29,7 +29,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi_utilities import repeat_every
 
 
-from fastapi import FastAPI, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 
 from cloaca.db.db import get_db_connection_with_env
 
@@ -238,6 +238,24 @@ def species_map_hotspots(
     bounds: str | None = None,
 ) -> Dict[str, Any]:
     return species_map.hotspots(region, species, month, period, parse_bounds(bounds))
+
+
+# What the busiest hotspots of one part of the map have in a month, for any list of targets: the
+# list itself stays in the browser.
+@Cloaca_App.get("/v1/species_map/likely")
+def species_map_likely(bounds: str, month: int = 0) -> Dict[str, Any]:
+    box = parse_bounds(bounds)
+    if box is None:
+        raise HTTPException(400, "bounds are required")
+    return species_map.likely(box, month)
+
+
+# Every bird reported from one hotspot in a month.
+@Cloaca_App.get("/v1/species_map/hotspot")
+def species_map_hotspot(
+    id: str, latitude: float, longitude: float, month: int = 0
+) -> Dict[str, Any]:
+    return species_map.hotspot(id, latitude, longitude, month)
 
 
 @Cloaca_App.on_event("startup")
