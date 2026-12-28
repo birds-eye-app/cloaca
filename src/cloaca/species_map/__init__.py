@@ -1057,8 +1057,10 @@ class SpeciesMap:
                 continue
             scope = self._scopes[r["code"]]
             if any(
-                b <= north and t >= south and (across or (l <= east and rt >= west))
-                for _, l, b, rt, t in self._extents(scope)
+                bottom <= north
+                and top >= south
+                and (across or (left <= east and right >= west))
+                for _, left, bottom, right, top in self._extents(scope)
             ):
                 out.append(scope)
         return out
