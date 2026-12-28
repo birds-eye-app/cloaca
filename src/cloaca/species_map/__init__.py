@@ -68,6 +68,15 @@ bigger size (`scale` in the response says which), with the best 2 km squares of 
 selection beside them in `top`. A map zoomed in asks again with `bounds` for the small squares
 of the part it shows.
 
+A TRUE PERCENTAGE CAN STILL MISLEAD, so three things are said beside it, only where they apply
+and never by changing the number (see experience(), rarity() and _hotspots_uncached()):
+
+  * a bird that experienced or accompanied birders find much more often than newcomers do
+  * a hotspot whose reports are all old, or were mostly made by one birder
+  * a bird that hardly ever turns up in the region at all, however many people went to see it
+
+They need columns that older tables do not have; without them they are simply left out.
+
 Fixed, parameterised queries only; codes are regex-checked. The files may be absent (new
 deployment, or a release not built yet): every endpoint answers 503 until they appear, and the
 loader re-checks on cloaca's periodic timer so new files are picked up without a restart.
@@ -91,6 +100,7 @@ REGION_RE = re.compile(r"^[A-Z]{2}(-[A-Z0-9]{1,3}){0,2}$")
 # state is ~30x Puerto Rico), so they are queried in place: both files are sorted by region and
 # then by the columns the queries filter on, and DuckDB skips the row groups that cannot match.
 IN_MEMORY = ("regions", "species")
+HOTSPOT_RE = re.compile(r"^L\d{1,12}$")
 SPECIES_RE = re.compile(r"^[a-z0-9]{3,12}$")
 PERIODS = ("day", "night")
 FILES = ("regions", "cells", "obs", "species")
@@ -193,6 +203,134 @@ def endemism(
     }
 
 
+# --- experience -------------------------------------------------------------------------
+# The tables compare outings alike in place, month, time of day and length: ones with an
+# experienced birder along against newcomers on their own. Nearly every bird is found more
+# often by the first (about twice, in New York), so only a gap well past that means "this one is
+# hard to find", and only when it is not chance: the low end of its 99 % interval counts too.
+# On New York's odd and even years apart, 94 % of the birds that passed on one half had a gap of
+# 2 or more on the other.
+GAP_RATIO = 2.5
+GAP_LOW = 1.5
+GAP_BIRDERS = 10
+# A region too thinly birded to say takes the country's answer, unless its own figures already
+# rule out a gap this big.
+GAP_RULED_OUT = 2.0
+EXPERIENCE_COLUMNS = (
+    "gap_ratio",
+    "gap_low",
+    "gap_birders",
+    "country_gap_ratio",
+    "country_gap_low",
+    "country_gap_birders",
+)
+
+
+def experience(
+    region: str,
+    ratio: Optional[float],
+    low: Optional[float],
+    birders: Optional[int],
+    country_ratio: Optional[float] = None,
+    country_low: Optional[float] = None,
+    country_birders: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """{"ratio", "place"} for a bird that takes experience (or a guide) to find, else None."""
+
+    def clear(r: Optional[float], lo: Optional[float], n: Optional[int]) -> bool:
+        return (
+            (r or 0) >= GAP_RATIO and (lo or 0) >= GAP_LOW and (n or 0) >= GAP_BIRDERS
+        )
+
+    if clear(ratio, low, birders):
+        return {"ratio": round(float(ratio or 0), 1), "place": region}
+    # the interval is symmetric around the ratio on a log scale
+    high = ratio * ratio / low if ratio and low else math.inf
+    if high >= GAP_RULED_OUT and clear(country_ratio, country_low, country_birders):
+        return {
+            "ratio": round(float(country_ratio or 0), 1),
+            "place": region.split("-")[0],
+        }
+    return None
+
+
+# A hotspot has too few newcomers' outings to speak for itself, so its own share is split by the
+# bird's usual gap first, and what each group did there then counts for more the more of it there is.
+GAP_PRIOR_OUTINGS = 30
+GAP_MIN_FOUND = 8
+GAP_MIN_SHOWN = 2.0
+
+
+def by_experience(
+    ratio: float, n: int, k: int, n_new: int, k_new: int, n_exp: int, k_exp: int
+) -> Optional[Dict[str, float]]:
+    """About how often a newcomer alone, and an experienced or accompanied birder, find a bird
+    at one hotspot; None where there is too little to say, or little difference."""
+    if k < GAP_MIN_FOUND or n < STRONG_N:
+        return None
+    # outings that are neither (a middling birder, a group of strangers) are put halfway
+    other = n - n_new - n_exp
+    base = k / (n_new + other * math.sqrt(ratio) + n_exp * ratio)
+    prior = GAP_PRIOR_OUTINGS
+    new = (k_new + prior * base) / (n_new + prior)
+    exp = (k_exp + prior * min(1.0, base * ratio)) / (n_exp + prior)
+    if exp < GAP_MIN_SHOWN * new:
+        return None
+    return {"new": round(new, 4), "experienced": round(exp, 4)}
+
+
+# --- rarity -----------------------------------------------------------------------------
+# Years, not reports: a Rufous Hummingbird that stayed a winter in a city park is on hundreds of
+# checklists. Any approved record counts here, not only standard outings.
+RARE_YEARS = 2
+# in a region with few outings, "seen in two years out of eight" describes the birders
+RARE_MIN_CHECKLISTS = 5_000
+
+
+def rarity(
+    years: Optional[int], first_year: int, last_year: int, checklists: int
+) -> Optional[Dict[str, Any]]:
+    """For a bird recorded in at most RARE_YEARS of the years covered. `years` has a bit per
+    year, the lowest for `first_year`."""
+    covered = last_year - first_year + 1
+    if not years or checklists < RARE_MIN_CHECKLISTS or covered < 3 * RARE_YEARS:
+        return None
+    seen = [first_year + i for i in range(covered) if years >> i & 1]
+    if not seen or len(seen) > RARE_YEARS:
+        return None
+    return {"years": seen, "of": covered, "first_year": first_year}
+
+
+# --- old reports ------------------------------------------------------------------------
+# A hotspot's reports are called old when there are none in at least this many later seasons,
+# on outings enough that this many reports were to be expected at the earlier rate. (If nothing
+# had changed, none at all would happen 1 time in 20.)
+OLD_SEASONS = 2
+OLD_EXPECTED = 3.0
+# One birder made at least this share of the reports, of at least this many.
+ONE_BIRDER_SHARE = 0.5
+ONE_BIRDER_FOUND = 5
+
+
+def is_old(k: int, n: int, n_since: int, seasons_since: int) -> bool:
+    before = n - n_since
+    return (
+        seasons_since >= OLD_SEASONS
+        and before > 0
+        and n_since * k / before >= OLD_EXPECTED
+    )
+
+
+def season_name(month: int, year: int) -> str:
+    """The season a year stands for in a month's three-month window: "2022–23" for the two
+    windows that run over New Year."""
+    if month == 12:
+        return f"{year}–{(year + 1) % 100:02d}"
+    if month == 1:
+        return f"{year - 1}–{year % 100:02d}"
+    return str(year)
+
+
 # locate(): how many squares away from a surveyed one a point may be and still count as covered
 # (5 squares of 0.02 degrees is about 11 km). Wide on purpose: in thinly birded country the
 # surveyed squares are far apart, and "no data here" flickering on and off while the map is
@@ -220,6 +358,13 @@ TOP_SQUARES = 25
 # A part of the map asked for with `bounds` is widened to whole blocks of this many squares (of
 # the size asked for), so that a map being dragged around keeps asking for the same few parts.
 BOUNDS_BLOCK = 50
+# likely(): this many hotspots at most (the ones with the most outings), each with at least this many
+# outings, and only birds seen there at least twice and on this share of them. A few hundred
+# hotspots with a hundred birds each is about 100 kB zipped.
+MAX_LIKELY_HOTSPOTS = 300
+LIKELY_MIN_OUTINGS = SOME_N
+LIKELY_MIN_FOUND = 2
+LIKELY_MIN_SHARE = 0.02
 # How many squares / pins the answers kept in memory may hold together: a common species in a
 # large region is tens of thousands, a rare one a handful, so counting answers says little.
 CACHED_SQUARES = 120_000
@@ -364,7 +509,7 @@ class SpeciesMap:
         # one row costs what a square does, so the empty answers count a little too
         self._cells = SizedCache(CACHED_SQUARES, lambda r: 100 + len(r["cells"]))
         self._species = lru_cache(maxsize=64)(self._species_uncached)
-        self._hotspots = SizedCache(CACHED_PINS, lambda r: 100 + len(r["hotspots"]))
+        self._hotspots = SizedCache(CACHED_PINS, self._pins)
         self._locate = lru_cache(maxsize=4096)(self._locate_uncached)
         self._extents = lru_cache(maxsize=32)(self._extents_uncached)
         self.has_hotspots = False
@@ -372,8 +517,16 @@ class SpeciesMap:
         self._hot_regions: frozenset = frozenset()
         self._scopes: Dict[str, Scope] = {}
         self._has_areas = False  # the squares carry state and county codes
+        self._has_who = False  # the tables say who found a bird, and when
 
     # --- loading ------------------------------------------------------------------------
+    @staticmethod
+    def _pins(answer: Dict[str, Any]) -> int:
+        """How much an answer about hotspots weighs in the cache; a bird at a hotspot is a
+        fraction of a pin where it is just a pair of numbers."""
+        pins = answer.get("hotspots", answer.get("birds", []))
+        return 100 + len(pins) + sum(len(h.get("birds", ())) for h in pins) // 4
+
     def paths(self) -> Dict[str, str]:
         return {f: os.path.join(self.dir, f"species_map_{f}.parquet") for f in FILES}
 
@@ -580,14 +733,18 @@ class SpeciesMap:
         )
         countries = self._countries(regions)
         scopes = self._make_scopes(regions, countries, areas)
+        has_who = split and self._tables_say_who(con, sorted(hot_regions))
         with self._lock:
             old, self._con, self._mtimes = self._con, con, mtimes
             self._scopes, self._has_areas = scopes, bool(areas)
+            self._has_who = has_who
             self.has_hotspots = has_hotspots
             self._split, self._hot_regions = split, hot_regions
             self.meta = {
                 "ready": True,
                 "hotspots": has_hotspots,
+                # there is a /likely and a /hotspot to ask
+                "birds": split and bool(hot_regions),
                 "regions": regions,
                 # countries that are mapped as several regions; the others are in `regions`
                 "countries": countries,
@@ -604,6 +761,25 @@ class SpeciesMap:
             self._extents.cache_clear()
         if old is not None:
             old.close()
+
+    def _tables_say_who(
+        self, con: duckdb.DuckDBPyConnection, regions: List[str]
+    ) -> bool:
+        """Whether the tables have the columns behind experience(), rarity() and is_old(). The
+        index is written last and all regions come from one build, so one of them will do."""
+        if not regions:
+            return False
+        want = {
+            "species": {*EXPERIENCE_COLUMNS, "region_years", "country_years"},
+            "hot": {"n_new", "n_exp"},
+            "hot_obs": {"k_top", "k_new", "k_exp", "last_season", "n_since"},
+        }
+        for table, columns in want.items():
+            path = os.path.join(self._split_dir(), regions[0], f"{table}.parquet")
+            have = con.execute(f"DESCRIBE SELECT * FROM read_parquet('{path}')")
+            if not columns <= {r[0] for r in have.fetchall()}:
+                return False
+        return True
 
     def _hot_mtimes(self) -> tuple:
         paths = [
@@ -657,16 +833,25 @@ class SpeciesMap:
                 across = "OR" if west > east else "AND"
                 inside = f"AND lat BETWEEN ? AND ? AND (lon >= ? {across} lon <= ?)"
                 inside_params = [south, north, west, east]
+            who_h, who_o = "NULL, NULL", "NULL, NULL, NULL, NULL, NULL, NULL"
+            if self._has_who:
+                who_h = "h.n_new, h.n_exp"
+                who_o = (
+                    "o.k_top, o.k_new, o.k_exp, o.last_season, o.n_since, "
+                    "o.seasons_since"
+                )
             rows = self._query(
                 "SELECT h.locality_id, h.name, h.lat, h.lon, h.n, o.k, h.observers, h.obs_eff, "
-                f"o.obs_det FROM (SELECT * FROM {hot} AND period = ? AND month = ? {inside}) h "
-                f"JOIN (SELECT region, locality_id, k, obs_det FROM {obs} "
+                f"o.obs_det, {who_h}, {who_o} "
+                f"FROM (SELECT * FROM {hot} AND period = ? AND month = ? {inside}) h "
+                f"JOIN (SELECT * FROM {obs} "
                 "AND species_code = ? AND period = ? AND month = ?) o "
                 f"USING (region, locality_id) ORDER BY {LOW_SQL} DESC LIMIT {MAX_PINS}",
                 [*hot_params, used, month, *inside_params]
                 + [*obs_params, species, used, month],
             )
-            for hid, name, lat, lon, n, k, observers, obs_eff, obs_det in rows:
+            gap = (sp.get("experience") or {}).get("ratio")
+            for hid, name, lat, lon, n, k, observers, obs_eff, obs_det, *who in rows:
                 low, high = wilson(k, n)
                 out.append(
                     {
@@ -683,11 +868,14 @@ class SpeciesMap:
                         "observers_effective": round(float(obs_eff), 1),
                         "observers_found": int(obs_det),
                         "support": support(n, obs_eff),
+                        **self._who_and_when(month, int(n), int(k), gap, *who),
                     }
                 )
+            # places it has not been reported from for years go below those where it still is
             out.sort(
                 key=lambda h: (
                     h["support"] == "thin",
+                    "old" in h,
                     -h["low"],
                     -h["checklists"],
                     h["id"],
@@ -707,6 +895,242 @@ class SpeciesMap:
             "available": self._has_hot(scope),
             "hotspots": out,
         }
+
+    @staticmethod
+    def _who_and_when(
+        month: int,
+        n: int,
+        k: int,
+        gap: Optional[float],
+        n_new: Optional[int],
+        n_exp: Optional[int],
+        k_top: Optional[int],
+        k_new: Optional[int],
+        k_exp: Optional[int],
+        last_season: Optional[int],
+        n_since: Optional[int],
+        seasons_since: Optional[int],
+    ) -> Dict[str, Any]:
+        """What to say beside a hotspot's percentage; most have none of these.
+
+        old            its reports all date from before: the last season with one, and the
+                       outings in later seasons, up to the end of the data
+        one_birder     how many of the reports the same person made
+        by_experience  for a bird that takes experience to find: see by_experience()
+        """
+        out: Dict[str, Any] = {}
+        if k_top is None or last_season is None:
+            return out
+        if is_old(k, n, n_since or 0, seasons_since or 0):
+            out["old"] = {
+                "last": season_name(month, last_season),
+                "checklists_since": int(n_since or 0),
+                "seasons_since": int(seasons_since or 0),
+            }
+        if k >= ONE_BIRDER_FOUND and k_top >= ONE_BIRDER_SHARE * k:
+            out["one_birder"] = int(k_top)
+        if gap and "old" not in out:
+            split = by_experience(
+                gap, n, k, n_new or 0, k_new or 0, n_exp or 0, k_exp or 0
+            )
+            if split:
+                out["by_experience"] = split
+        return out
+
+    def likely(self, bounds: Bounds, month: int = 0) -> Dict[str, Any]:
+        """What the busiest hotspots in one part of the map have in a month: every bird with the
+        share of outings that report it. Which of them someone still needs is worked out by the
+        caller, so that a life list never has to be sent here.
+
+        `hotspots[].birds` holds [index into `species`, outings that found it]; the share is of
+        the hotspot's `day` or `night` outings, by the species' `period`. Old reports (is_old)
+        are left out: they are no reason to go now.
+        """
+        self._check("any", month, "auto")
+        self._query("SELECT 1")  # 503 when nothing is loaded
+        # a coarse grid of requests, so that a map being dragged around keeps hitting the cache
+        snapped = self._snap(bounds, 0.002)
+        assert snapped is not None
+        return self._hotspots.get(
+            ("likely", month, snapped), lambda: self._likely_uncached(snapped, month)
+        )
+
+    def _likely_uncached(self, bounds: Bounds, month: int) -> Dict[str, Any]:
+        west, south, east, north = bounds
+        inside = f"lat BETWEEN ? AND ? AND (lon >= ? {'OR' if west > east else 'AND'} lon <= ?)"
+        found: List[tuple] = []
+        for scope in self._regions_in(bounds):
+            hot, params = self._from("hot", scope)
+            obs, obs_params = self._from("hot_obs", scope)
+            found += self._birds_at(
+                f"SELECT * FROM {hot} AND month = ? AND {inside}",
+                [*params, month, south, north, west, east],
+                obs,
+                [*obs_params, month],
+                "o.k >= ? AND o.k >= ? * h.n",
+                [LIKELY_MIN_FOUND, LIKELY_MIN_SHARE],
+                busiest=True,
+            )
+        species: Dict[str, int] = {}
+        out_species: List[Dict[str, Any]] = []
+        places: Dict[str, Dict[str, Any]] = {}
+        for row in found:
+            place, bird = self._bird_at(month, row)
+            if "old" in bird:
+                continue
+            code = bird["code"]
+            if code not in species:
+                species[code] = len(out_species)
+                about = ("code", "name", "scientific_name", "period", "endemic")
+                marks = ("experience", "rarity")
+                out_species.append({k: bird[k] for k in (*about, *marks) if k in bird})
+            kept = places.setdefault(place["id"], {**place, "birds": []})
+            kept[bird["period"]] = place[bird["period"]] or kept[bird["period"]]
+            kept["birds"].append([species[code], bird["found"]])
+        ranked = sorted(places.values(), key=lambda p: (-(p["day"] or 0), p["id"]))
+        return {
+            "month": month,
+            "bounds": bounds,
+            "species": out_species,
+            "hotspots": ranked[:MAX_LIKELY_HOTSPOTS],
+            "capped": len(ranked) > MAX_LIKELY_HOTSPOTS,
+        }
+
+    def hotspot(
+        self, hotspot_id: str, lat: float, lon: float, month: int = 0
+    ) -> Dict[str, Any]:
+        """Every bird reported from one hotspot in a month, the likeliest first. `lat` and `lon`
+        say where to look for it: the tables are filed by region."""
+        self._check("any", month, "auto")
+        if not HOTSPOT_RE.match(hotspot_id or ""):
+            raise HTTPException(400, "bad hotspot id")
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise HTTPException(400, "bad coordinates")
+        self._query("SELECT 1")
+        return self._hotspots.get(
+            ("hotspot", hotspot_id, month, round(lat, 1), round(lon, 1)),
+            lambda: self._hotspot_uncached(hotspot_id, lat, lon, month),
+        )
+
+    def _hotspot_uncached(
+        self, hotspot_id: str, lat: float, lon: float, month: int
+    ) -> Dict[str, Any]:
+        near = (lon - 0.05, max(-90, lat - 0.05), lon + 0.05, min(90, lat + 0.05))
+        for scope in self._regions_in(near):
+            hot, params = self._from("hot", scope)
+            obs, obs_params = self._from("hot_obs", scope)
+            rows = self._birds_at(
+                f"SELECT * FROM {hot} AND month = ? AND locality_id = ?",
+                [*params, month, hotspot_id],
+                obs,
+                [*obs_params, month],
+            )
+            if not rows:
+                continue
+            place, _ = self._bird_at(month, rows[0])
+            birds = []
+            for row in rows:
+                at, bird = self._bird_at(month, row)
+                place[bird["period"]] = at[bird["period"]]
+                birds.append(bird)
+            birds.sort(key=lambda b: ("old" in b, -b["frequency"], b["name"]))
+            release = next(
+                r["release"] for r in self.meta["regions"] if r["code"] == scope.code
+            )
+            return {"month": month, "release": release, **place, "birds": birds}
+        raise HTTPException(404, f"no outings from hotspot {hotspot_id} in that month")
+
+    def _regions_in(self, bounds: Bounds) -> List[Scope]:
+        """The mapped regions with hotspots whose surveyed squares reach into `bounds`."""
+        west, south, east, north = bounds
+        out = []
+        for r in self.meta["regions"]:
+            if r["code"] not in self._hot_regions:
+                continue
+            # the frame leaves out the outermost 1 %: look a little past it before opening files
+            w, s, e, n = r["bbox"]
+            pad = LOCATE_PAD_DEG
+            if s - pad > north or n + pad < south:
+                continue
+            across = west > east or w > e or e - w > 180
+            if not across and (w - pad > east or e + pad < west):
+                continue
+            scope = self._scopes[r["code"]]
+            if any(
+                b <= north and t >= south and (across or (l <= east and rt >= west))
+                for _, l, b, rt, t in self._extents(scope)
+            ):
+                out.append(scope)
+        return out
+
+    def _birds_at(
+        self,
+        hot: str,
+        hot_params: List[Any],
+        obs: str,
+        obs_params: List[Any],
+        keep: str = "true",
+        keep_params: List[Any] = [],
+        busiest: bool = False,
+    ) -> List[tuple]:
+        """One row per hotspot and bird, over the part of the day the bird is looked for in."""
+        who = "h.n_new, h.n_exp, o.k_top, o.k_new, o.k_exp, o.last_season, o.n_since, "
+        who += "o.seasons_since"
+        few = (
+            f"JOIN (SELECT locality_id FROM hot WHERE period = 'day' "
+            f"AND n >= {LIKELY_MIN_OUTINGS} ORDER BY n DESC, locality_id "
+            f"LIMIT {MAX_LIKELY_HOTSPOTS + 1}) USING (locality_id)"
+        )
+        rows = self._query(
+            f"WITH hot AS MATERIALIZED ({hot}) SELECT h.region, h.locality_id, h.name, h.lat, "
+            "h.lon, h.state_code, h.county_code, h.period, h.n, h.obs_eff, o.species_code, o.k, "
+            f"{who if self._has_who else ', '.join(['NULL'] * 8)} "
+            f"FROM hot h {few if busiest else ''} JOIN (SELECT * FROM {obs} AND month = ?) o "
+            f"USING (locality_id, period) WHERE {keep}",
+            [*hot_params, *obs_params, *keep_params],
+        )
+        if not rows:
+            return []
+        about = {
+            s["code"]: s for s in self._species(self._scopes[rows[0][0]])["species"]
+        }
+        return [
+            (about[r[10]], *r)
+            for r in rows
+            if r[10] in about and about[r[10]]["period"] == r[7]
+        ]
+
+    def _bird_at(self, month: int, row: tuple) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """A row of _birds_at as (the hotspot, the bird there)."""
+        about, region, hid, name, lat, lon, state, county, period, n, eff, code, k = (
+            row[:13]
+        )
+        county_scope = self._scopes.get(county or "")
+        place = {
+            "id": hid,
+            "name": place_name(name),
+            "lat": float(lat),
+            "lon": float(lon),
+            "country": self._scopes[region].country,
+            "state": state,
+            "county_name": county_scope.name if county_scope else None,
+            # outings in this month, by day and after dark
+            "day": int(n) if period == "day" else None,
+            "night": int(n) if period == "night" else None,
+        }
+        warnings = self._who_and_when(month, int(n), int(k), None, *row[13:])
+        bird = {
+            **about,
+            "period": period,
+            "found": int(k),
+            "checklists": int(n),
+            "frequency": round(k / n, 4),
+            "support": support(n, eff),
+            **warnings,
+        }
+        for of_the_region in ("cells", "periods", "family"):
+            bird.pop(of_the_region, None)
+        return place, bird
 
     def _query(self, sql: str, params: Optional[list] = None) -> List[tuple]:
         if self._con is None and not self.reload_if_changed():
@@ -917,6 +1341,7 @@ class SpeciesMap:
             rs,
             cs,
             xs,
+            *extra,
         ) in self._species_rows(scope):
             k, n, cells = (kn, nn, cn) if period == "night" else (kd, nd, cd)
             k, n = float(k or 0), float(n or 0)
@@ -938,9 +1363,33 @@ class SpeciesMap:
                         p for p, kk in (("day", kd), ("night", kn)) if kk and kk > 0
                     ],
                     "endemic": endemic,
+                    **self._marks(scope, *extra),
                 }
             )
         return {"region": scope.code, "species": out}
+
+    def _marks(self, scope: Scope, *extra: Any) -> Dict[str, Any]:
+        """A species' `experience` and `rarity`, each None for most. They are worked out for a
+        mapped region or its country; a state or county inside a region gets the region's."""
+        if not extra:
+            return {}
+        *gaps, region_years, country_years = extra
+        whole = len(scope.regions) > 1
+        code = scope.country if whole else scope.regions[0]
+        gap = experience(code, *(gaps[3:] if whole else gaps))
+        parts = [r for r in self.meta["regions"] if r["code"] in scope.regions]
+        rare = rarity(
+            country_years if whole else region_years,
+            parts[0]["first_year"],
+            parts[0]["last_year"],
+            sum(r["checklists"] for r in parts),
+        )
+        for mark, place in ((gap, gap and gap["place"]), (rare, code)):
+            if mark:
+                mark["place"] = place
+                named = self._scopes.get(place)
+                mark["place_name"] = named.name if named else scope.names.get(place)
+        return {"experience": gap, "rarity": rare}
 
     def _species_rows(self, scope: Scope) -> List[tuple]:
         """One row per species. A mapped region has them ready; a country adds up its regions,
@@ -951,6 +1400,9 @@ class SpeciesMap:
             "k_day, n_day, cells_day, k_night, n_night, cells_night, "
             "range_cells, region_share, country_share, exotic_share "
         )
+        marks = [*EXPERIENCE_COLUMNS, "region_years", "country_years"]
+        marks = marks if self._has_who else []
+        columns += "".join(f", {c}" for c in marks)
         if scope.column is None and len(scope.regions) == 1:
             return self._query(
                 f"SELECT {columns} FROM {table} ORDER BY taxon_order", params
@@ -1005,14 +1457,16 @@ class SpeciesMap:
             "about AS (SELECT species_code, min(common_name) AS common_name, "
             "min(scientific_name) AS scientific_name, min(family) AS family, "
             "min(taxon_order) AS taxon_order, max(range_cells) AS range_cells, "
-            "max(country_share) AS country_share, max(exotic_share) AS exotic_share "
+            "max(country_share) AS country_share, max(exotic_share) AS exotic_share"
+            f"{''.join(f', max({c}) AS {c}' for c in marks)} "
             "FROM species GROUP BY 1) "
             # the same rule for a night bird as for a region: night is clearly where it is found
             "SELECT species_code, common_name, scientific_name, family, "
             "CASE WHEN k_night >= 10 AND n_night > 0 AND "
             "k_night / n_night > 5 * k_day / greatest(n_day, 1) THEN 'night' ELSE 'day' END, "
             "k_day, n_day, cells_day, k_night, n_night, cells_night, "
-            "range_cells, region_share, country_share, exotic_share "
+            "range_cells, region_share, country_share, exotic_share"
+            f"{''.join(f', {c}' for c in marks)} "
             f"FROM ({counts}) JOIN about USING (species_code), ({effort}) "
             "ORDER BY taxon_order",
             [*params, *extra],
@@ -1232,6 +1686,8 @@ class SpeciesMap:
                 "family": sp["family"],
                 "period": sp["period"],
                 "endemic": sp["endemic"],
+                "experience": sp.get("experience"),
+                "rarity": sp.get("rarity"),
             },
             "period": used,
             "month": month,

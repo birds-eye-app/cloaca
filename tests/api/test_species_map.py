@@ -14,9 +14,14 @@ from cloaca import species_map as species_map_module
 from cloaca.species_map import (
     SizedCache,
     SpeciesMap,
+    by_experience,
     endemism,
+    experience,
     frame_around,
+    is_old,
     place_name,
+    rarity,
+    season_name,
     smallest_frame,
     support,
     wilson,
@@ -821,3 +826,201 @@ def test_sized_cache_drops_the_least_used_past_its_budget():
     make("huge", 50)  # kept until something else is asked for
     make("huge", 50)
     assert made.count("huge") == 1
+
+
+# --- what is said beside a percentage: experience, rarity, old and one-person reports ---
+
+
+def test_experience_needs_a_large_gap_that_is_not_chance():
+    assert experience("US-NY", 2.9, 2.1, 300) == {"ratio": 2.9, "place": "US-NY"}
+    assert experience("US-NY", 2.2, 2.1, 300) is None  # certain, but not large
+    assert experience("US-NY", 4.0, 1.2, 300) is None  # large, but could well be chance
+    assert experience("US-NY", 4.0, 2.0, 4) is None  # four people's say-so
+    assert experience("US-NY", None, None, None) is None
+
+    # too few birders to say: what holds in the country...
+    country = (3.0, 2.5, 80)
+    assert experience("MX-OAX", 2.8, 0.7, 4, *country) == {"ratio": 3.0, "place": "MX"}
+    assert experience("MX-OAX", None, None, None, *country)["place"] == "MX"
+    # ... unless it is plainly not so here
+    assert experience("MX-OAX", 1.2, 1.0, 40, *country) is None
+
+
+def test_a_hotspots_share_splits_by_experience():
+    # 12 % overall; newcomers' own outings are few, so the bird's usual gap does most of the work
+    split = by_experience(3.0, n=400, k=48, n_new=30, k_new=0, n_exp=250, k_exp=38)
+    assert split is not None
+    assert split["new"] < 0.05 and 0.13 < split["experienced"] < 0.18
+    # newcomers did as well here: nothing to warn about at this place
+    assert by_experience(3.0, 400, 72, 150, 27, 150, 30) is None
+    assert by_experience(3.0, 400, 7, 30, 0, 250, 7) is None  # too few finds
+    # never past 100 %
+    high = by_experience(5.0, 100, 80, 60, 40, 40, 40)
+    assert high is None or high["experienced"] <= 1
+
+
+def test_rarity_counts_years_not_reports():
+    assert rarity(0b00000010, 2019, 2026, 50_000) == {
+        "years": [2020],
+        "of": 8,
+        "first_year": 2019,
+    }
+    assert rarity(0b10000010, 2019, 2026, 50_000)["years"] == [2020, 2026]
+    assert rarity(0b10010010, 2019, 2026, 50_000) is None
+    assert rarity(0b00000010, 2019, 2026, 900) is None  # hardly anybody was looking
+    assert rarity(None, 2019, 2026, 50_000) is None
+    assert rarity(0, 2019, 2026, 50_000) is None
+
+
+def test_old_reports_need_later_seasons_with_enough_outings():
+    assert is_old(k=105, n=403, n_since=146, seasons_since=3)
+    assert not is_old(k=105, n=403, n_since=146, seasons_since=1)  # one bad winter
+    assert not is_old(k=3, n=300, n_since=100, seasons_since=3)  # 1.5 to be expected
+    assert not is_old(k=5, n=10, n_since=10, seasons_since=3)
+    assert season_name(0, 2022) == season_name(6, 2022) == "2022"
+    assert season_name(12, 2022) == "2022–23" and season_name(1, 2023) == "2022–23"
+
+
+def add_who(directory):
+    """The columns of newer tables, on the files of make_world."""
+    con = duckdb.connect()
+
+    def add(region, table, columns):
+        path = f"{directory}/species_map/{region}/{table}.parquet"
+        con.execute(
+            f"CREATE OR REPLACE TABLE t AS SELECT *, {columns} FROM read_parquet('{path}')"
+        )
+        con.execute(f"COPY t TO '{path}' (FORMAT parquet)")
+
+    for region in ("MX-OAX", "MX-CHP", "BZ"):
+        jay = "species_code = 'dwajay1'"
+        add(
+            region,
+            "species",
+            f"""CASE WHEN {jay} AND region = 'MX-OAX' THEN 2.8 END AS gap_ratio,
+                CASE WHEN {jay} AND region = 'MX-OAX' THEN 0.7 END AS gap_low,
+                CASE WHEN {jay} AND region = 'MX-OAX' THEN 4 END AS gap_birders,
+                CASE WHEN {jay} THEN 3.0 END AS country_gap_ratio,
+                CASE WHEN {jay} THEN 2.0 END AS country_gap_low,
+                CASE WHEN {jay} THEN 60 END AS country_gap_birders,
+                CASE WHEN region = 'MX-CHP' THEN 1 ELSE 255 END AS region_years,
+                255 AS country_years""",
+        )
+        add(region, "hot", "(n * 0.2)::INTEGER AS n_new, (n * 0.6)::INTEGER AS n_exp")
+        # Spot 851: old; Spot 850: one birder made 40 of the 50 reports
+        add(
+            region,
+            "hot_obs",
+            """CASE locality_id WHEN 'L850MX-OAX' THEN 40 ELSE 1 END AS k_top,
+               0 AS k_new, (k * 0.8)::INTEGER AS k_exp,
+               CASE locality_id WHEN 'L851MX-OAX' THEN 2021 ELSE 2026 END AS last_season,
+               CASE locality_id WHEN 'L851MX-OAX' THEN 6 ELSE 0 END AS n_since,
+               CASE locality_id WHEN 'L851MX-OAX' THEN 4 ELSE 0 END AS seasons_since""",
+        )
+
+
+def test_marks_and_warnings_come_with_newer_tables(tmp_path, monkeypatch):
+    make_world(tmp_path)
+    add_who(tmp_path)
+    monkeypatch.setattr(species_map_module, "RARE_MIN_CHECKLISTS", 100)
+    sm = SpeciesMap(str(tmp_path))
+    assert sm.reload_if_changed()
+
+    def marks(region):
+        return {
+            s["name"]: (s["experience"], s["rarity"])
+            for s in sm.species(region)["species"]
+        }
+
+    mexico = {"ratio": 3.0, "place": "MX", "place_name": "Mexico"}
+    # the state cannot say by itself, and a county gets what its state gets
+    for region in ("MX-OAX", "MX-OAX-001", "MX"):
+        assert marks(region)["Dwarf Jay"] == (mexico, None)
+    assert marks("MX-OAX")["Mottled Owl"] == (None, None)
+    assert marks("MX-CHP")["Mottled Owl"][1] == {
+        "years": [2019],
+        "of": 8,
+        "first_year": 2019,
+        "place": "MX-CHP",
+        "place_name": "Chiapas",
+    }
+    assert sm.cells("MX-OAX", "dwajay1")["species"]["experience"] == mexico
+
+    pins = sm.hotspots("MX-OAX", "dwajay1")["hotspots"]
+    by = {p["name"]: p for p in pins}
+    # the best share of all, but none since 2021: after the ones where it is still found
+    assert [p["name"] for p in pins] == ["Spot 850", "Spot 870", "Spot 851"]
+    assert by["Spot 851"]["old"] == {
+        "last": "2021",
+        "checklists_since": 6,
+        "seasons_since": 4,
+    }
+    assert "by_experience" not in by["Spot 851"]
+    assert by["Spot 850"]["one_birder"] == 40 and "old" not in by["Spot 850"]
+    split = by["Spot 850"]["by_experience"]
+    assert split["new"] < 0.5 < split["experienced"]
+    assert not {"old", "one_birder", "by_experience"} & set(by["Spot 870"])
+
+
+def test_older_tables_have_no_marks(world):
+    assert "experience" not in get(world, "species", region="MX-OAX")["species"][0]
+    for pin in get(world, "hotspots", region="MX-OAX", species="dwajay1")["hotspots"]:
+        assert not {"old", "one_birder", "by_experience"} & set(pin)
+
+
+def test_likely_and_hotspot_list_birds_place_by_place(tmp_path, monkeypatch):
+    make_world(tmp_path)
+    add_who(tmp_path)
+    from cloaca import main
+
+    monkeypatch.setattr(main, "species_map", SpeciesMap(str(tmp_path)))
+    client = TestClient(main.Cloaca_App)
+
+    # both states and Belize reach into this box; only Oaxaca and Chiapas have jays
+    body = get(client, "likely", bounds="-97.5,15.5,-87,18.5")
+    assert [s["name"] for s in body["species"]] == ["Dwarf Jay"]
+    assert body["species"][0]["experience"]["ratio"] == 3.0
+    spots = {h["name"]: h for h in body["hotspots"]}
+    # one report is not enough (Chiapas's half of Spot 870), and old ones are no reason to go
+    assert set(spots) == {"Spot 850", "Spot 870"}
+    assert spots["Spot 850"]["birds"] == [[0, 50]]
+    assert spots["Spot 850"]["day"] == 100 and spots["Spot 850"]["night"] is None
+    assert spots["Spot 850"]["state"] == "MX-OAX"
+    assert spots["Spot 850"]["county_name"] == "Ixtlán"
+    assert not body["capped"]
+
+    # the busiest ones when there are too many
+    monkeypatch.setattr(species_map_module, "MAX_LIKELY_HOTSPOTS", 1)
+    body = get(client, "likely", bounds="-97.5,15.5,-90,18.5")
+    assert [h["name"] for h in body["hotspots"]] == ["Spot 850"]
+
+    # eBird's ids are digits only
+    path = tmp_path / "species_map" / "MX-OAX"
+    con = duckdb.connect()
+    for table in ("hot", "hot_obs"):
+        file = f"{path}/{table}.parquet"
+        con.execute(
+            "CREATE OR REPLACE TABLE t AS SELECT * REPLACE "
+            f"(replace(locality_id, 'MX-OAX', '') AS locality_id) FROM read_parquet('{file}')"
+        )
+        con.execute(f"COPY t TO '{file}' (FORMAT parquet)")
+    body = get(client, "hotspot", id="L851", latitude=17.03, longitude=-96.59)
+    assert body["name"] == "Spot 851" and body["release"] == "relJul-2026"
+    [jay] = body["birds"]
+    assert (jay["found"], jay["checklists"], jay["frequency"]) == (30, 40, 0.75)
+    assert jay["old"]["last"] == "2021" and jay["endemic"]["level"] == "endemic"
+
+
+def test_likely_and_hotspot_refuse_bad_input(world):
+    for path, params in (
+        ("likely", {}),
+        ("likely", {"bounds": ""}),
+        ("likely", {"bounds": "1,2,3"}),
+        ("likely", {"bounds": "-97,15,-90,18", "month": 13}),
+        ("hotspot", {"id": "x'", "latitude": 17, "longitude": -96}),
+        ("hotspot", {"id": "L1", "latitude": 95, "longitude": -96}),
+    ):
+        status = world.get(f"/v1/species_map/{path}", params=params).status_code
+        assert status in (400, 422), (path, params)
+    missing = {"id": "L999", "latitude": 17.01, "longitude": -96.59}
+    assert world.get("/v1/species_map/hotspot", params=missing).status_code == 404
