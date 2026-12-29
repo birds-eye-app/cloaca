@@ -321,6 +321,36 @@ def is_old(k: int, n: int, n_since: int, seasons_since: int) -> bool:
     )
 
 
+# People stop going to see a stray once it has left, so its hotspot never gets the later outings
+# that is_old() asks for: in the winter of 2023-24, 164 of 211 outings at one in the Bronx reported
+# a MacGillivray's Warbler, and no later winter has any outings there. A bird found on under this share of its region's outings is taken
+# to have moved on once it goes unreported for OLD_SEASONS whole seasons, visited or not. Not so
+# a bird that is regular around there: an unvisited hotspot most likely still has it.
+STRAY_SHARE = 0.005
+
+
+def last_whole_season(month: int, release: str) -> Optional[int]:
+    """The latest season of a month's window that the data covers to its end. "relNov-2026" has
+    all of Sep-Nov 2026, but only the first month of Nov-Jan 2026-27."""
+    match = re.match(r"^rel([A-Z][a-z]{2})-(\d{4})$", release or "")
+    if not match or match[1] not in MONTHS:
+        return None
+    end, year = MONTHS.index(match[1]) + 1, int(match[2])
+    if month == 12:  # ends in January of the year after
+        return year - 1
+    return year if end >= (month + 1 if month else 12) else year - 1
+
+
+def moved_on(last_season: int, whole: Optional[int], share: Optional[float]) -> bool:
+    """`share`: of the region's outings, all year, that report the species."""
+    return (
+        whole is not None
+        and share is not None
+        and share < STRAY_SHARE
+        and whole - last_season >= OLD_SEASONS
+    )
+
+
 def season_name(month: int, year: int) -> str:
     """The season a year stands for in a month's three-month window: "2022–23" for the two
     windows that run over New Year."""
@@ -836,6 +866,7 @@ class SpeciesMap:
             part = self._within(scope, bounds)
             hot, hot_params = self._from("hot", part)
             obs, obs_params = self._from("hot_obs", part)
+            about, about_params = self._from("species", part)
             inside, inside_params = "", []
             if bounds:
                 west, south, east, north = bounds
@@ -850,17 +881,24 @@ class SpeciesMap:
                     "o.seasons_since"
                 )
             rows = self._query(
-                "SELECT h.locality_id, h.name, h.lat, h.lon, h.n, o.k, h.observers, h.obs_eff, "
+                "SELECT h.region, s.share, "
+                "h.locality_id, h.name, h.lat, h.lon, h.n, o.k, h.observers, h.obs_eff, "
                 f"o.obs_det, {who_h}, {who_o} "
                 f"FROM (SELECT * FROM {hot} AND period = ? AND month = ? {inside}) h "
                 f"JOIN (SELECT * FROM {obs} "
                 "AND species_code = ? AND period = ? AND month = ?) o "
-                f"USING (region, locality_id) ORDER BY {LOW_SQL} DESC LIMIT {MAX_PINS}",
+                "USING (region, locality_id) "
+                f"LEFT JOIN (SELECT region, k_{used} / nullif(n_{used}, 0) AS share "
+                f"FROM {about} AND species_code = ?) s USING (region) "
+                f"ORDER BY {LOW_SQL} DESC LIMIT {MAX_PINS}",
                 [*hot_params, used, month, *inside_params]
-                + [*obs_params, species, used, month],
+                + [*obs_params, species, used, month, *about_params, species],
             )
+            whole = self._whole_seasons(month)
             gap = (sp.get("experience") or {}).get("ratio")
-            for hid, name, lat, lon, n, k, observers, obs_eff, obs_det, *who in rows:
+            for row in rows:
+                region, share, hid, name, lat, lon, n, k, observers, *more = row
+                obs_eff, obs_det, *who = more
                 low, high = wilson(k, n)
                 out.append(
                     {
@@ -877,7 +915,9 @@ class SpeciesMap:
                         "observers_effective": round(float(obs_eff), 1),
                         "observers_found": int(obs_det),
                         "support": support(n, obs_eff),
-                        **self._who_and_when(month, int(n), int(k), gap, *who),
+                        **self._who_and_when(
+                            month, int(n), int(k), gap, whole[region], share, *who
+                        ),
                     }
                 )
             # places it has not been reported from for years go below those where it still is
@@ -905,12 +945,21 @@ class SpeciesMap:
             "hotspots": out,
         }
 
+    def _whole_seasons(self, month: int) -> Dict[str, Optional[int]]:
+        """last_whole_season() of every mapped region."""
+        return {
+            r["code"]: last_whole_season(month, r["release"])
+            for r in self.meta["regions"]
+        }
+
     @staticmethod
     def _who_and_when(
         month: int,
         n: int,
         k: int,
         gap: Optional[float],
+        whole: Optional[int],
+        share: Optional[float],
         n_new: Optional[int],
         n_exp: Optional[int],
         k_top: Optional[int],
@@ -922,15 +971,18 @@ class SpeciesMap:
     ) -> Dict[str, Any]:
         """What to say beside a hotspot's percentage; most have none of these.
 
-        old            its reports all date from before: the last season with one, and the
-                       outings in later seasons, up to the end of the data
+        old            its reports all date from before (is_old(), moved_on()): the last season
+                       with one, and the outings in later seasons, up to the end of the data.
+                       There may have been none.
         one_birder     how many of the reports the same person made
         by_experience  for a bird that takes experience to find: see by_experience()
         """
         out: Dict[str, Any] = {}
         if k_top is None or last_season is None:
             return out
-        if is_old(k, n, n_since or 0, seasons_since or 0):
+        if is_old(k, n, n_since or 0, seasons_since or 0) or moved_on(
+            last_season, whole, share
+        ):
             out["old"] = {
                 "last": season_name(month, last_season),
                 "checklists_since": int(n_since or 0),
@@ -952,8 +1004,8 @@ class SpeciesMap:
         caller, so that a life list never has to be sent here.
 
         `hotspots[].birds` holds [index into `species`, outings that found it]; the share is of
-        the hotspot's `day` or `night` outings, by the species' `period`. Old reports (is_old)
-        are left out: they are no reason to go now.
+        the hotspot's `day` or `night` outings, by the species' `period`. Old reports (is_old,
+        moved_on) are left out: they are no reason to go now.
         """
         self._check("any", month, "auto")
         self._query("SELECT 1")  # 503 when nothing is loaded
@@ -1223,7 +1275,14 @@ class SpeciesMap:
             "day": int(n) if period == "day" else None,
             "night": int(n) if period == "night" else None,
         }
-        warnings = self._who_and_when(month, int(n), int(k), None, *row[13:])
+        release = next(
+            r["release"] for r in self.meta["regions"] if r["code"] == region
+        )
+        whole = last_whole_season(month, release)
+        share = about["frequency"]
+        warnings = self._who_and_when(
+            month, int(n), int(k), None, whole, share, *row[13:]
+        )
         bird = {
             **about,
             "period": period,
