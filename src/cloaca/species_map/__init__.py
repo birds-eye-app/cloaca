@@ -365,6 +365,15 @@ MAX_LIKELY_HOTSPOTS = 300
 LIKELY_MIN_OUTINGS = SOME_N
 LIKELY_MIN_FOUND = 2
 LIKELY_MIN_SHARE = 0.02
+# busiest(): this many hotspots at most, each with at least this many outings, and the birds
+# counted there: those on at least this share of them. The share decides how fair the count is to
+# a quiet place. Taking 10 outings at random from well-birded hotspots (New York, Oaxaca, Mexico
+# City), a count of birds on 1 % of outings comes to about 63 % of what all their outings give,
+# because more birding finds more birds; at 5 % it comes to about 100 %, and never drifts by more
+# than a quarter either way from there up. Below 10 outings it still falls short by about a fifth.
+MAX_BUSIEST_HOTSPOTS = 1000
+BUSIEST_MIN_OUTINGS = SOME_N
+COMMON_SHARE = 0.05
 # How many squares / pins the answers kept in memory may hold together: a common species in a
 # large region is tens of thousands, a rare one a handful, so counting answers says little.
 CACHED_SQUARES = 120_000
@@ -996,6 +1005,90 @@ class SpeciesMap:
             "capped": len(ranked) > MAX_LIKELY_HOTSPOTS,
         }
 
+    def busiest(self, bounds: Bounds, month: int = 0) -> Dict[str, Any]:
+        """The most birded hotspots in one part of the map in a month, each with how many birds
+        are commonly found there: on at least COMMON_SHARE of its outings. By day only, which is
+        when nearly all outings are. Unlike likely() it takes a view of any size.
+        """
+        self._check("any", month, "auto")
+        self._query("SELECT 1")  # 503 when nothing is loaded
+        # a coarse grid of requests, coarser for a bigger view, so that dragging hits the cache
+        west, south, east, north = bounds
+        scale = next((s for s in SCALES if north - south <= 2 * s), SCALES[-1])
+        snapped = self._snap(bounds, 0.002, scale)
+        assert snapped is not None
+        return self._hotspots.get(
+            ("busiest", month, snapped), lambda: self._busiest_uncached(snapped, month)
+        )
+
+    def _busiest_uncached(self, bounds: Bounds, month: int) -> Dict[str, Any]:
+        west, south, east, north = bounds
+        rows: List[tuple] = []
+        regions = [r["code"] for r in self._regions_near(bounds)]
+        if regions:
+            files = [self._hot_file(r, "hot") for r in regions]
+            across = "OR" if west > east else "AND"
+            rows = self._query(
+                "SELECT locality_id, name, lat, lon, n, region "
+                "FROM read_parquet(?) WHERE period = 'day' AND month = ? AND n >= ? "
+                f"AND lat BETWEEN ? AND ? AND (lon >= ? {across} lon <= ?) "
+                f"ORDER BY n DESC, locality_id LIMIT {MAX_BUSIEST_HOTSPOTS + 1}",
+                [files, month, BUSIEST_MIN_OUTINGS, south, north, west, east],
+            )
+        capped = len(rows) > MAX_BUSIEST_HOTSPOTS
+        rows = rows[:MAX_BUSIEST_HOTSPOTS]
+        birds: Dict[Tuple[str, str], int] = {}
+        if rows:
+            found = sorted({r[5] for r in rows})
+            # a bird that has stopped turning up is not one to count on (see is_old())
+            still = ""
+            if self._has_who:
+                still = (
+                    f"AND NOT (seasons_since >= {OLD_SEASONS} AND n > n_since "
+                    f"AND n_since * k >= {OLD_EXPECTED} * (n - n_since))"
+                )
+            counts = self._query(
+                "WITH h AS (SELECT region, locality_id, n FROM read_parquet(?) "
+                "WHERE period = 'day' AND month = ? AND list_contains(?, locality_id)) "
+                "SELECT region, locality_id, count(*) FROM read_parquet(?) o "
+                "JOIN h USING (region, locality_id) "
+                f"WHERE period = 'day' AND month = ? AND k >= {COMMON_SHARE} * n {still} "
+                "GROUP BY ALL",
+                [
+                    [self._hot_file(r, "hot") for r in found],
+                    month,
+                    [r[0] for r in rows],
+                    [self._hot_file(r, "hot_obs") for r in found],
+                    month,
+                ],
+            )
+            birds = {(r[0], r[1]): int(r[2]) for r in counts}
+        out: Dict[str, Dict[str, Any]] = {}
+        for hid, name, lat, lon, n, region in rows:
+            # one on a border can have a part in two regions: the bigger part speaks for it
+            out.setdefault(
+                hid,
+                {
+                    "id": hid,
+                    "name": place_name(name),
+                    "lat": float(lat),
+                    "lon": float(lon),
+                    "outings": int(n),
+                    "species": birds.get((region, hid), 0),
+                },
+            )
+        return {
+            "month": month,
+            "bounds": bounds,
+            "common_share": COMMON_SHARE,
+            "hotspots": list(out.values()),
+            "capped": capped,
+        }
+
+    def _hot_file(self, region: str, table: str) -> str:
+        # only for codes out of the loaded index
+        return os.path.join(self._split_dir(), region, f"{table}.parquet")
+
     def hotspot(
         self, hotspot_id: str, lat: float, lon: float, month: int = 0
     ) -> Dict[str, Any]:
@@ -1040,8 +1133,8 @@ class SpeciesMap:
             return {"month": month, "release": release, **place, "birds": birds}
         raise HTTPException(404, f"no outings from hotspot {hotspot_id} in that month")
 
-    def _regions_in(self, bounds: Bounds) -> List[Scope]:
-        """The mapped regions with hotspots whose surveyed squares reach into `bounds`."""
+    def _regions_near(self, bounds: Bounds) -> List[Dict[str, Any]]:
+        """The mapped regions with hotspots whose frame reaches into `bounds`, or nearly."""
         west, south, east, north = bounds
         out = []
         for r in self.meta["regions"]:
@@ -1055,6 +1148,16 @@ class SpeciesMap:
             across = west > east or w > e or e - w > 180
             if not across and (w - pad > east or e + pad < west):
                 continue
+            out.append(r)
+        return out
+
+    def _regions_in(self, bounds: Bounds) -> List[Scope]:
+        """The mapped regions with hotspots whose surveyed squares reach into `bounds`."""
+        west, south, east, north = bounds
+        out = []
+        for r in self._regions_near(bounds):
+            w, _, e, _ = r["bbox"]
+            across = west > east or w > e or e - w > 180
             scope = self._scopes[r["code"]]
             if any(
                 bottom <= north

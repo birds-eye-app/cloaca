@@ -1011,8 +1011,64 @@ def test_likely_and_hotspot_list_birds_place_by_place(tmp_path, monkeypatch):
     assert jay["old"]["last"] == "2021" and jay["endemic"]["level"] == "endemic"
 
 
+def test_busiest_counts_the_birds_common_at_each_hotspot(tmp_path, monkeypatch):
+    make_world(tmp_path)
+    from cloaca import main
+
+    monkeypatch.setattr(main, "species_map", SpeciesMap(str(tmp_path)))
+    client = TestClient(main.Cloaca_App)
+    everywhere = "-98,15,-87,19"
+
+    body = get(client, "busiest", bounds=everywhere)
+    spots = [(h["name"], h["outings"], h["species"]) for h in body["hotspots"]]
+    # the busiest first, also those where nothing is common
+    assert spots == [
+        ("Spot 840", 620, 0),
+        ("Spot 860", 300, 0),
+        ("Spot 860", 200, 0),
+        ("Spot 805", 100, 0),
+        ("Spot 850", 100, 1),
+        ("Spot 851", 40, 1),
+        ("Spot 870", 30, 1),
+        ("Spot 870", 10, 1),
+    ]
+    assert not body["capped"] and body["common_share"] == 0.05
+
+    # only what is in view
+    body = get(client, "busiest", bounds="-96.7,16.95,-96.5,17.05")
+    assert {h["name"] for h in body["hotspots"]} == {"Spot 850", "Spot 851"}
+    # nowhere near a mapped region
+    assert get(client, "busiest", bounds="10,40,11,41")["hotspots"] == []
+
+    # a bird seen on fewer outings than that is not common there
+    monkeypatch.setattr(species_map_module, "COMMON_SHARE", 0.6)
+    monkeypatch.setattr(species_map_module, "MAX_BUSIEST_HOTSPOTS", 6)
+    client = TestClient(main.Cloaca_App)
+    monkeypatch.setattr(main, "species_map", SpeciesMap(str(tmp_path)))
+    body = get(client, "busiest", bounds=everywhere)
+    assert body["capped"] and len(body["hotspots"]) == 6
+    assert [h["name"] for h in body["hotspots"] if h["species"]] == ["Spot 851"]
+
+
+def test_busiest_leaves_out_birds_that_stopped_turning_up(tmp_path, monkeypatch):
+    make_world(tmp_path)
+    add_who(tmp_path)
+    from cloaca import main
+
+    monkeypatch.setattr(main, "species_map", SpeciesMap(str(tmp_path)))
+    client = TestClient(main.Cloaca_App)
+    body = get(client, "busiest", bounds="-96.7,16.95,-96.5,17.05")
+    # Spot 851's jays were last seen in 2021
+    assert {h["name"]: h["species"] for h in body["hotspots"]} == {
+        "Spot 850": 1,
+        "Spot 851": 0,
+    }
+
+
 def test_likely_and_hotspot_refuse_bad_input(world):
     for path, params in (
+        ("busiest", {}),
+        ("busiest", {"bounds": "-97,15,-90,18", "month": 13}),
         ("likely", {}),
         ("likely", {"bounds": ""}),
         ("likely", {"bounds": "1,2,3"}),
