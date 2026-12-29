@@ -250,6 +250,15 @@ def species_map_likely(bounds: str, month: int = 0) -> Dict[str, Any]:
     return species_map.likely(box, month)
 
 
+# The most birded hotspots of one part of the map in a month, and how many birds are common there.
+@Cloaca_App.get("/v1/species_map/busiest")
+def species_map_busiest(bounds: str, month: int = 0) -> Dict[str, Any]:
+    box = parse_bounds(bounds)
+    if box is None:
+        raise HTTPException(400, "bounds are required")
+    return species_map.busiest(box, month)
+
+
 # Every bird reported from one hotspot in a month.
 @Cloaca_App.get("/v1/species_map/hotspot")
 def species_map_hotspot(
