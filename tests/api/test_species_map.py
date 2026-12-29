@@ -19,6 +19,8 @@ from cloaca.species_map import (
     experience,
     frame_around,
     is_old,
+    last_whole_season,
+    moved_on,
     place_name,
     rarity,
     season_name,
@@ -960,6 +962,52 @@ def test_marks_and_warnings_come_with_newer_tables(tmp_path, monkeypatch):
     split = by["Spot 850"]["by_experience"]
     assert split["new"] < 0.5 < split["experienced"]
     assert not {"old", "one_birder", "by_experience"} & set(by["Spot 870"])
+
+
+def test_last_whole_season():
+    assert last_whole_season(12, "relNov-2026") == 2025
+    assert last_whole_season(1, "relNov-2026") == 2026
+    assert last_whole_season(10, "relNov-2026") == 2026
+    assert last_whole_season(11, "relNov-2026") == 2025
+    assert last_whole_season(0, "relNov-2026") == 2025
+    assert last_whole_season(0, "relDec-2026") == 2026
+    assert last_whole_season(5, "whatever") is None
+
+
+def test_moved_on_is_for_strays_only():
+    assert moved_on(2023, 2025, 0.0002)
+    assert not moved_on(2024, 2025, 0.0002)  # one winter without it
+    assert not moved_on(2023, 2025, 0.03)  # regular here: nobody has been to look
+    assert not moved_on(2023, None, 0.0002) and not moved_on(2023, 2025, None)
+
+
+def test_a_stray_nobody_visits_any_more_is_old(tmp_path, monkeypatch):
+    make_world(tmp_path)
+    add_who(tmp_path)
+    file = f"{tmp_path}/species_map/MX-OAX/hot_obs.parquet"
+    con = duckdb.connect()
+    con.execute(
+        "CREATE TABLE t AS SELECT * REPLACE (0 AS n_since, 0 AS seasons_since) "
+        f"FROM read_parquet('{file}')"
+    )
+    con.execute(f"COPY t TO '{file}' (FORMAT parquet)")
+
+    def spot_851(sm):
+        assert sm.reload_if_changed()
+        pins = sm.hotspots("MX-OAX", "dwajay1")["hotspots"]
+        whole = sm.hotspots("MX", "dwajay1")["hotspots"]
+        likely = sm.likely((-97.5, 15.5, -90, 18.5))["hotspots"]
+        return (
+            next(p for p in pins if p["name"] == "Spot 851").get("old"),
+            next(p for p in whole if p["name"] == "Spot 851").get("old"),
+            "Spot 851" in [h["name"] for h in likely],
+        )
+
+    # a jay that is regular in the state: still to be expected where nobody has looked
+    assert spot_851(SpeciesMap(str(tmp_path))) == (None, None, True)
+    monkeypatch.setattr(species_map_module, "STRAY_SHARE", 1.1)
+    old = {"last": "2021", "checklists_since": 0, "seasons_since": 0}
+    assert spot_851(SpeciesMap(str(tmp_path))) == (old, old, False)
 
 
 def test_older_tables_have_no_marks(world):
